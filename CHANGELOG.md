@@ -7,6 +7,15 @@ This file does not reconstruct earlier milestones.
 
 ## [Unreleased]
 
+- Each poll pass that reads the complete list of open pull requests forgets
+  the pull requests that are no longer open, and each pass that reads the
+  complete branch list forgets the tips of branches that are no longer listed
+  (refs under `refs/heads/` only). Before, the state kept one entry for every
+  pull request and branch it ever saw, which kept their commits alive in the
+  completed map until `poll.json` reached its 1 MiB limit and every pass failed
+  with `STATE_INVALID`. A pass that did not read a list (the unchanged-list
+  answer) prunes nothing. Each prune logs a `state_pruned` line with the
+  counts on stderr.
 ## [0.1.29] - 2026-11-28
 
 - The automatic retry of a base-commit refusal decides whether a commit is

@@ -101,6 +101,16 @@ original submission is retried at most three times, then stays blocked. Success
 is never posted for a run that was not captured at the commit it reports on.
 Every decision writes an `auto_retry` line to stderr.
 
+Poll state does not keep what GitHub no longer lists. A pass that reads the
+whole open pull request list removes `pulls` entries for numbers not in it. A
+pass that reads the whole branch list removes `tips` entries under
+`refs/heads/` that are not in it. A pass that gets the unchanged-list answer, or
+stops before the list is complete, removes nothing. Completed-run records for
+the commits those entries named are then dropped by the size prune. The state
+file is limited to 1 MiB, and a pass over the limit fails with `STATE_INVALID`
+before it submits anything. Each prune writes a `state_pruned` line with its
+counts to stderr.
+
 A pull request can move while a poll pass runs: main advances, or the pull
 request is updated. When the fetched merge ref is not the listed base and head
 (or the head and the base branch's current tip), the poller reads the pull
