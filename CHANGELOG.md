@@ -7,6 +7,12 @@ This file does not reconstruct earlier milestones.
 
 ## [Unreleased]
 
+- The poll state file shrinks when it reaches its size limit, not after every
+  prune: forgetting closed pull requests and deleted branches frees what the
+  completed map keeps for them, and that map is trimmed the next time a save
+  would pass the limit. A pull request that one pass's list leaves out because a
+  page shifted is forgotten and read as new on the next pass; its completed
+  records keep it from running a second time.
 - Each poll pass that reads the complete list of open pull requests forgets
   the pull requests that are no longer open, and each pass that reads the
   complete branch list forgets the tips of branches that are no longer listed

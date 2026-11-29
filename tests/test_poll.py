@@ -2722,6 +2722,34 @@ class PollTests(unittest.TestCase):
         self.assertEqual(after["tips"], before["tips"])
         self.assertNotIn('{"state_pruned"', log.getvalue())
 
+    def test_a_pull_request_left_out_of_one_list_by_a_page_shift_is_read_as_new_without_a_second_run(
+        self,
+    ):
+        def mutate(seed):
+            (seed / "feature-9.txt").write_text("feature\n")
+
+        _tip, head = self._open_feature(9, mutate)
+        listed = list(self.server.pulls)
+        self.poll()
+        before = json.loads((self.state / "poll.json").read_text())
+        self.assertIn("9", before["pulls"])
+        runs = self.runs()
+        # A pull request opened or closed between two pages can leave an open
+        # pull request out of one pass's list. It is pruned from the state.
+        self.server.pulls = []
+        self.server.etags["pulls"] = "pulls-shifted"
+        self.poll()
+        pruned = json.loads((self.state / "poll.json").read_text())
+        self.assertNotIn("9", pruned["pulls"])
+        # The next pass lists it again, reads it as new, and the completed
+        # record for the same commits keeps it from running a second time.
+        self.server.pulls = listed
+        self.server.etags["pulls"] = "pulls-back"
+        again = self.poll()
+        self.assertEqual(self.runs(), runs)
+        self.assertEqual(again["submitted"], [])
+        self.assertIn("9", json.loads((self.state / "poll.json").read_text())["pulls"])
+
     def test_a_pass_that_did_not_list_pull_requests_or_branches_prunes_nothing(self):
         tip = self._tip()
         self.server.branches = [{"name": "main", "commit": {"sha": tip}}]
