@@ -2257,6 +2257,7 @@ class Pass:
         if listed is None:
             return
         body, etag, paged = listed
+        listed_refs = set()
         for item in body:
             if not isinstance(item, dict):
                 raise PollError("API_REJECTED", "GitHub branch list is not usable")
@@ -2266,6 +2267,8 @@ class Pass:
             ref = _ref_name(self.clone, "heads", name)
             if not self._push(ref, sha):
                 return
+            listed_refs.add(ref)
+        self._prune_deleted_tips(listed_refs)
         self.listed_tips = {
             item["commit"]["sha"]
             for item in body
@@ -2291,6 +2294,7 @@ class Pass:
             if not self._pull(item):
                 return
             open_numbers.add(str(item["number"]))
+        self._prune_closed_pulls(open_numbers)
         self.open_pull_heads = {
             item["head"]["sha"]
             for item in body
@@ -2982,6 +2986,41 @@ class Pass:
             ):
                 return True
         return False
+
+    def _prune_closed_pulls(self, open_numbers):
+        """Forget pull requests that this pass's complete open list no longer has.
+
+        State keeps one entry per pull request it ever saw. Without this the
+        entries pile up, keep every commit they name alive in the completed
+        map, and the state file reaches its size limit.
+        """
+
+        pulls = self.state.get("pulls")
+        if not isinstance(pulls, dict):
+            return
+        stale = [key for key in pulls if key not in open_numbers]
+        for key in stale:
+            del pulls[key]
+        self._note_pruned("pulls", len(stale))
+
+    def _prune_deleted_tips(self, listed_refs):
+        """Forget branch tips for branches that this pass's complete branch list no longer has."""
+
+        tips = self.state.get("tips")
+        if not isinstance(tips, dict):
+            return
+        stale = [ref for ref in tips if ref.startswith("refs/heads/") and ref not in listed_refs]
+        for ref in stale:
+            del tips[ref]
+        self._note_pruned("tips", len(stale))
+
+    def _note_pruned(self, kind, count):
+        if count == 0:
+            return
+        self._checkpoint()
+        print(  # noqa: T201  pruned state counts on stderr
+            canonical({"state_pruned": {kind: count}}), file=sys.stderr, flush=True
+        )
 
     def _prune_merge_mismatches(self, open_numbers):
         mismatches = self.state.get("merge_mismatches")

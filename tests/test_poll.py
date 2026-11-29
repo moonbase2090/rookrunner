@@ -2649,6 +2649,98 @@ class PollTests(unittest.TestCase):
             if request["path"].split("?", 1)[0].endswith("/pulls/9")
         ]
 
+    def test_closed_pull_requests_and_deleted_branches_leave_the_state(self):
+        def mutate(seed):
+            (seed / "feature-9.txt").write_text("feature\n")
+
+        _tip, head = self._open_feature(9, mutate)
+        tip = self._tip()
+        self.server.branches = [
+            {"name": "main", "commit": {"sha": tip}},
+            {"name": "feature-9", "commit": {"sha": head}},
+        ]
+        self.server.etags["branches"] = "branches-1"
+        self.poll()
+        saved = json.loads((self.state / "poll.json").read_text())
+        self.assertIn("9", saved["pulls"])
+        self.assertIn("refs/heads/feature-9", saved["tips"])
+        completed = dict(saved["completed"])
+        # A pull request that closed long ago and a branch that was deleted are
+        # still remembered. Neither is listed any more.
+        saved["pulls"]["3"] = {
+            "head": "1" * 40,
+            "base": "2" * 40,
+            "merge": "3" * 40,
+            "commits": "trusted",
+        }
+        saved["tips"]["refs/heads/gone"] = "4" * 40
+        saved["tips"]["refs/tags/keep"] = "5" * 40
+        (self.state / "poll.json").write_text(canonical(saved))
+        self.server.pulls = [item for item in self.server.pulls if item["number"] == 9]
+        self.server.branches = [{"name": "main", "commit": {"sha": tip}}]
+        self.server.pulls = []
+        self.server.etags["pulls"] = "pulls-closed"
+        self.server.etags["branches"] = "branches-2"
+        log = io.StringIO()
+        with contextlib.redirect_stderr(log):
+            self.poll()
+        after = json.loads((self.state / "poll.json").read_text())
+        self.assertNotIn("9", after["pulls"])
+        self.assertNotIn("3", after["pulls"])
+        self.assertNotIn("refs/heads/feature-9", after["tips"])
+        self.assertNotIn("refs/heads/gone", after["tips"])
+        self.assertIn("refs/heads/main", after["tips"])
+        self.assertEqual(after["tips"]["refs/tags/keep"], "5" * 40)
+        self.assertEqual(after["completed"], completed)
+        counts = [
+            json.loads(line)["state_pruned"]
+            for line in log.getvalue().splitlines()
+            if line.startswith('{"state_pruned"')
+        ]
+        self.assertIn({"pulls": 2}, counts)
+        self.assertIn({"tips": 2}, counts)
+
+    def test_open_pull_requests_and_listed_branches_stay_in_the_state(self):
+        def mutate(seed):
+            (seed / "feature-9.txt").write_text("feature\n")
+
+        _tip, head = self._open_feature(9, mutate)
+        tip = self._tip()
+        self.server.branches = [
+            {"name": "main", "commit": {"sha": tip}},
+            {"name": "feature-9", "commit": {"sha": head}},
+        ]
+        self.poll()
+        before = json.loads((self.state / "poll.json").read_text())
+        self.server.etags["pulls"] = "pulls-again"
+        self.server.etags["branches"] = "branches-again"
+        log = io.StringIO()
+        with contextlib.redirect_stderr(log):
+            self.poll()
+        after = json.loads((self.state / "poll.json").read_text())
+        self.assertEqual(after["pulls"], before["pulls"])
+        self.assertEqual(after["tips"], before["tips"])
+        self.assertNotIn('{"state_pruned"', log.getvalue())
+
+    def test_a_pass_that_did_not_list_pull_requests_or_branches_prunes_nothing(self):
+        tip = self._tip()
+        self.server.branches = [{"name": "main", "commit": {"sha": tip}}]
+        self.poll()
+        saved = json.loads((self.state / "poll.json").read_text())
+        saved["pulls"]["3"] = {
+            "head": "1" * 40,
+            "base": "2" * 40,
+            "merge": "3" * 40,
+            "commits": "trusted",
+        }
+        saved["tips"]["refs/heads/gone"] = "4" * 40
+        (self.state / "poll.json").write_text(canonical(saved))
+        # Same validators: GitHub answers 304 for both lists, so nothing is listed.
+        self.poll()
+        after = json.loads((self.state / "poll.json").read_text())
+        self.assertIn("3", after["pulls"])
+        self.assertIn("refs/heads/gone", after["tips"])
+
     def test_a_pull_request_that_moved_to_a_new_head_mid_check_is_rechecked_at_the_new_head(self):
         def mutate(seed):
             (seed / "feature-9.txt").write_text("feature\n")
