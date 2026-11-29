@@ -2730,9 +2730,20 @@ class PollTests(unittest.TestCase):
 
         _tip, head = self._open_feature(9, mutate)
         listed = list(self.server.pulls)
+        run_id = self.poll()["submitted"][0]["run_id"]
+        # Finish the run and report it, so its submission is retired into the
+        # completed map and nothing in flight can hide a second submission.
+        record = self.worker.get(run_id)
+        record["state"] = "succeeded"
+        record["exit_code"] = 0
+        with self.worker.guard, self.worker.db:
+            self.worker.save(record)
+        self.server.etags["pulls"] = "pulls-reported"
         self.poll()
         before = json.loads((self.state / "poll.json").read_text())
         self.assertIn("9", before["pulls"])
+        self.assertEqual(before["submissions"], [])
+        self.assertEqual(len(before["completed"]), 1)
         runs = self.runs()
         # A pull request opened or closed between two pages can leave an open
         # pull request out of one pass's list. It is pruned from the state.
@@ -2741,14 +2752,18 @@ class PollTests(unittest.TestCase):
         self.poll()
         pruned = json.loads((self.state / "poll.json").read_text())
         self.assertNotIn("9", pruned["pulls"])
-        # The next pass lists it again, reads it as new, and the completed
+        self.assertEqual(len(pruned["completed"]), 1)
+        # The next pass lists it again and reads it as new. The completed
         # record for the same commits keeps it from running a second time.
         self.server.pulls = listed
         self.server.etags["pulls"] = "pulls-back"
         again = self.poll()
         self.assertEqual(self.runs(), runs)
         self.assertEqual(again["submitted"], [])
-        self.assertIn("9", json.loads((self.state / "poll.json").read_text())["pulls"])
+        after = json.loads((self.state / "poll.json").read_text())
+        self.assertEqual(after["submissions"], [])
+        self.assertEqual(len(after["completed"]), 1)
+        self.assertIn("9", after["pulls"])
 
     def test_a_pass_that_did_not_list_pull_requests_or_branches_prunes_nothing(self):
         tip = self._tip()
