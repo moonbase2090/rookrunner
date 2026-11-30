@@ -1,11 +1,13 @@
 # Changelog
 
 The format is Keep a Changelog. Versions follow semantic versioning.
-The current package version is 0.1.29. A published release section
+The current package version is 0.1.30. A published release section
 names the wheel and tarball hashes once those files are published.
 This file does not reconstruct earlier milestones.
 
 ## [Unreleased]
+
+## [0.1.30] - 2026-11-29
 
 - The poll state file shrinks when it reaches its size limit, not after every
   prune: forgetting closed pull requests and deleted branches frees what the
@@ -24,6 +26,10 @@ This file does not reconstruct earlier milestones.
   with `STATE_INVALID`. A pass that did not read a list (the unchanged-list
   answer) prunes nothing. Each prune logs a `state_pruned` line with the
   counts on stderr.
+
+- The package version is 0.1.30. A wheel and a source tarball can be built
+  from this tree. This change does not create a tag.
+
 ## [0.1.29] - 2026-11-28
 
 - The automatic retry of a base-commit refusal decides whether a commit is
