@@ -68,6 +68,21 @@ before a run is refused for storage the least recently used idle cache is
 removed. A cache in use is never removed. apt is not cached because its
 directories are written by root.
 
+The same unit holds a compiler output cache when the worker has an `sccache`
+binary (`worker --compiler-cache-binary`, else the worker's `PATH`; none means
+no compiler cache and no error). It is the `sccache` directory under the
+mounted `/github/cache`, so the namespace, image, repository binding, size
+limit, age limit, disk budget and freeing before a storage refusal are the
+package cache's, and a run with no package cache has none. The binary and a
+small wrapper script are bind-mounted read-only under `/opt/rookrunner`. The
+defaults `RUSTC_WRAPPER`, `CARGO_INCREMENTAL=0`, `SCCACHE_DIR` and
+`SCCACHE_CACHE_SIZE` are soft: a workflow that sets `RUSTC_WRAPPER` or
+`CARGO_BUILD_RUSTC_WRAPPER` in any env layer keeps its wrapper and receives
+none of the four. The wrapper runs the compiler itself when `sccache` does not
+start in the image. Concurrent jobs each run their own `sccache` server in
+their own container and share the directory, whose entries `sccache` writes
+atomically.
+
 If the merge ref is still not the expected one after those re-reads and its
 second parent is the head and its first parent is an ancestor of the listed
 base, GitHub built it on an older base and has not rebuilt it. The refusal that
