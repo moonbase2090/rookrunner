@@ -12,7 +12,7 @@ from execution_core.actions import ActionStore
 from execution_core.concurrency import (
     MAX_PENDING,
     decide,
-    eligible,
+    eligible_runs,
     resolve_groups,
 )
 from execution_core.expr import ExprError
@@ -64,8 +64,10 @@ class ConcurrencyPolicyTests(unittest.TestCase):
         running = _run("running", "running", "deploy")
         waiting = _run("waiting", "queued", "deploy")
         other = _run("other", "queued", "docs")
-        self.assertEqual(eligible([waiting, other], [running])["run_id"], "other")
-        self.assertIsNone(eligible([waiting], [running]))
+        self.assertEqual(
+            [r["run_id"] for r in eligible_runs([waiting, other], [running])], ["other"]
+        )
+        self.assertEqual(list(eligible_runs([waiting], [running])), [])
 
     def test_group_text_uses_the_event_ref(self):
         plan = {
