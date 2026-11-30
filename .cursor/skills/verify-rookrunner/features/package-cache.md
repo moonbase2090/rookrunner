@@ -10,7 +10,7 @@ job outside the trust boundary does not. The proof uses real containers.
 - `cache-lock` makes two concurrent jobs wait on cargo's package cache lock.
 - `cache-budget` counts the cache toward the disk budget and frees an idle cache before a run is refused.
 - `cache-age` removes a cache unused for the maximum age, never one in use.
-- `compiler-cache` mounts a read-only `sccache` and a wrapper, keeps the compiler output in the same unit, and leaves a workflow's own `RUSTC_WRAPPER` alone.
+- `compiler-cache` mounts a read-only `sccache` and a wrapper, gives each job a private directory of hard links that is merged back into the unit, and leaves a workflow's own `RUSTC_WRAPPER` or incremental setting alone.
 
 ## How to get to it (user POV)
 
@@ -39,7 +39,10 @@ base image must be cached or downloadable.
 - `test_compiler_cache` runs real containers with a stand-in `sccache`: the wrapper
   and directory land in the unit, two namespaces share no entry, a job with no
   package cache gets none, a workflow wrapper is kept, a binary that cannot start
-  in the image never fails the build, and three jobs at once lose no entry.
+  in the image never fails the build, and three jobs at once each get their own
+  directory and all their entries are merged. `RealServerTests` run real `sccache`
+  servers and need `ROOKRUNNER_TEST_SCCACHE` (a static binary) and
+  `ROOKRUNNER_TEST_RUST_IMAGE` (a local image with rustc); CI skips them.
   Set `ROOKRUNNER_DOCKER_CONTEXT` to the engine's context when it is not `default`.
 - To see it on a worker, start one with `--runner-image` set to an image that
   sets `CARGO_HOME`, submit two push-event jobs, and list
