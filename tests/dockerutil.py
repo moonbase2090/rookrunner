@@ -68,3 +68,15 @@ def foreign_named(text, own=None):
         if name and not same_container(container_id, own):
             found.append(name)
     return found
+
+
+def reconcile_worker_state(repo, state):
+    """Recover this fixture's durable Docker claims before discarding its state."""
+    from execution_core.worker import Worker
+
+    worker = Worker(repo, state)
+    worker.stop.set()  # The fixture is closing. Recover without starting queued jobs.
+    try:
+        worker.start()
+    finally:
+        worker.close()

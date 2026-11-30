@@ -325,7 +325,27 @@ def docker_subprocess_env():
     return env
 
 
-def _docker_invoke(args, timeout):
+_DAEMON_MARKERS = (
+    "cannot connect to the docker daemon",
+    "is the docker daemon running",
+    "failed to connect to the docker api",
+)
+
+
+def daemon_unreachable(stderr):
+    """True when Docker CLI output says the engine cannot be reached.
+
+    A dead engine otherwise surfaces as "image digest will not resolve",
+    which blames the caller pin. Name the engine instead.
+    """
+
+    if not isinstance(stderr, bytes | bytearray):
+        return False
+    text = bytes(stderr).decode("utf-8", errors="replace").lower()
+    return any(marker in text for marker in _DAEMON_MARKERS)
+
+
+def docker_invoke(args, timeout):
     binary = shutil.which("docker")
     if binary is None or not isinstance(args, list | tuple):
         raise OSError("docker missing")
@@ -364,7 +384,7 @@ def probe_secrets_unshared(image, partners, secrets_dir=None, invoke=None):
     if secrets_dir is None:
         secrets_dir = probe_directories()[0]
     if invoke is None:
-        invoke = _docker_invoke
+        invoke = docker_invoke
     source = _mount_source(secrets_dir, partners)
     code, _stdout, _stderr = _invoke(
         invoke,
