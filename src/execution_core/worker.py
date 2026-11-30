@@ -82,6 +82,7 @@ import tempfile
 import threading
 import uuid
 from datetime import datetime, UTC
+from time import monotonic
 
 from . import __version__
 from .actions import (
@@ -94,7 +95,8 @@ from .actions import (
 from .artifacts import ArtifactError, file_identity, named_manifest, read_bytes
 from .upload import load_uploads
 from .attempt import AttemptError, materialize_attempt
-from .concurrency import MAX_PENDING, decide, eligible, group_keys, resolve_groups
+from . import cpu_budget
+from .concurrency import MAX_PENDING, decide, eligible_runs, group_keys, resolve_groups
 from .diagnose import DiagnoseError, append_skip
 from .disk import (
     DEFAULT_DISK_BUDGET,
@@ -192,15 +194,13 @@ _IMAGE_ID = re.compile(r"^sha256:[0-9a-f]{64}$")
 _IMAGE_REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*(?::[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}$")
 _STEP_TEXT = 65536
 _QUEUED_ROWS = (
-    "SELECT record, request FROM runs "
-    "WHERE json_extract(record, '$.state')='queued' "
-    "ORDER BY sequence"
+    "SELECT record FROM runs WHERE json_extract(record, '$.state')='queued' ORDER BY sequence"
 )
 # While this process holds an unresolved container, leave queued workflow jobs
 # queued. Development fixtures own no container and can still run. Restart
 # keeps a separate retained set and blocks only reuse of those identities.
 _QUEUED_FIXTURE_ROWS = (
-    "SELECT record, request FROM runs "
+    "SELECT record FROM runs "
     "WHERE json_extract(record, '$.state')='queued' "
     "AND json_extract(record, '$.input.kind')='development_fixture' "
     "ORDER BY sequence"
@@ -723,6 +723,7 @@ class Worker:
         self.execution_error = None
         self.runner_image_error = None
         self.live = {}
+        self.cpu_poll_after = 0.0
         self.unresolved = {}
         self.retained = {}
         self._pending_concurrency_cancels = []
@@ -822,6 +823,9 @@ class Worker:
                     record TEXT NOT NULL,
                     log BLOB NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS cpu_claims (
+                    run_id TEXT PRIMARY KEY, cpus INTEGER NOT NULL, engine TEXT
+                );
                 CREATE TABLE IF NOT EXISTS artifacts (
                     id TEXT PRIMARY KEY,
                     run_id TEXT NOT NULL,
@@ -894,7 +898,24 @@ class Worker:
                     )
                 ]
             )
+            pending_cpu = self.db.execute(
+                "SELECT run_id, engine FROM cpu_claims WHERE engine IS NOT NULL"
+            ).fetchall()
+            if pending_cpu:
+                engine, _ = cpu_budget.host_budget()
+                if any(row["engine"] != engine for row in pending_cpu):
+                    raise ValueError("restore the original Docker engine to reconcile CPU claims")
             self._reconcile_interrupted()
+            for row in pending_cpu:
+                record = self.get(row["run_id"])
+                attempt = record.get("attempt_id")
+                if attempt not in self.retained:
+                    self._release_cpu_claim(record)
+            with self.db:
+                self.db.execute(
+                    "DELETE FROM cpu_claims WHERE engine IS NULL AND run_id IN "
+                    "(SELECT id FROM runs WHERE json_extract(record, '$.state') != 'queued')"
+                )
             self.runner_image_error = runner_image_readiness(self.runner_image)
             if os.path.lexists(self.socket_path):
                 if not stat.S_ISSOCK(self.socket_path.lstat().st_mode):
@@ -1041,7 +1062,20 @@ class Worker:
             if not attempt_id or attempt_id in self.retained:
                 continue
             status, name = self._ownership_status(attempt_id)
-            if status == "name" and owned_container_present(name):
+            claim = self.db.execute(
+                "SELECT 1 FROM cpu_claims WHERE run_id=? AND engine IS NOT NULL",
+                (record["run_id"],),
+            ).fetchone()
+            if status == "name" and claim:
+                if not release_owned_container(name):
+                    self.retained[attempt_id] = name
+                    continue
+                self._delete_ownership(attempt_id)
+                with self.db:
+                    record["cleanup"] = "confirmed_no_external_resources"
+                    self.save(record)
+                    self._release_finished_attempt(record)
+            elif status == "name" and owned_container_present(name):
                 self.retained[attempt_id] = name
             elif status == "invalid":
                 self.retained[attempt_id] = None
@@ -1167,6 +1201,10 @@ class Worker:
             return current
 
     def save(self, record):
+        if record.get("state") == "cancelled":
+            self.db.execute(
+                "DELETE FROM cpu_claims WHERE run_id=? AND engine IS NULL", (record["run_id"],)
+            )
         self.db.execute(
             "UPDATE runs SET record=? WHERE id=?", (canonical(record), record["run_id"])
         )
@@ -1303,27 +1341,92 @@ class Worker:
     def _select_queued(self, fixture_only):
         """Return the next queued run that is not waiting on its own group."""
 
+        if self.cpu_poll_after > monotonic():
+            fixture_only = True
         sql = _QUEUED_FIXTURE_ROWS if fixture_only else _QUEUED_ROWS
+        queued = self.db.execute(sql).fetchall()
+        if not queued:
+            return None
         running = [
             json.loads(row[0])
             for row in self.db.execute(
                 "SELECT record FROM runs WHERE json_extract(record, '$.state')='running'"
             )
         ]
-        queued = []
-        requests = []
-        for row in self.db.execute(sql):
-            queued.append(json.loads(row[0]))
-            requests.append(json.loads(row[1]))
-        chosen = eligible(queued, running)
-        if chosen is None:
+        host = None
+        for record in eligible_runs((json.loads(row[0]) for row in queued), running):
+            if record["input"]["kind"] != "workflow_job":
+                break
+            try:
+                if host is None:
+                    host = (*cpu_budget.host_budget(), cpu_budget.occupied_slots())
+                if self._claim_cpus(record, *host):
+                    break
+            except (cpu_budget.BudgetError, PlanError, VerifyError, OSError) as exc:
+                self._fail_unclaimed(record, _error_text(exc))
+                self._release_cpu_claim(record)
+                return None
+        else:
+            if host:
+                # Other processes release capacity independently of this worker.
+                self.cpu_poll_after = monotonic() + 1
             return None
-        index = next(
-            position
-            for position, record in enumerate(queued)
-            if record["run_id"] == chosen["run_id"]
-        )
-        return chosen, requests[index]
+        request = self.db.execute(
+            "SELECT request FROM runs WHERE id=?", (record["run_id"],)
+        ).fetchone()
+        return record, json.loads(request[0])
+
+    def _claim_cpus(self, record, engine, capacity, occupied):
+        run_id = record["run_id"]
+        row = self.db.execute(
+            "SELECT cpus, engine FROM cpu_claims WHERE run_id=?", (run_id,)
+        ).fetchone()
+        if row is None:
+            # Queued submissions accepted before CPU accounting lack a stored cost.
+            pinned = record["input"]
+            snapshot = self.state / "snapshots" / pinned["snapshot_id"]
+            verify_snapshot(snapshot, pinned["digest"])
+            store = self.action_store()
+            with store.guard:
+                planned = plan_snapshot(snapshot, pinned["job_id"], action_store=store)
+            if planned["digest"] != pinned["plan_digest"]:
+                raise cpu_budget.BudgetError("queued plan changed before CPU admission")
+            cost = cpu_budget.job_cpus(planned["plan"]["jobs"])
+            with self.db:
+                self.db.execute("INSERT INTO cpu_claims(run_id, cpus) VALUES (?,?)", (run_id, cost))
+        else:
+            cost = row["cpus"]
+            if row["engine"] is not None and row["engine"] != engine:
+                raise cpu_budget.BudgetError("Docker engine changed during CPU admission")
+        if cost > capacity:
+            raise cpu_budget.BudgetError(
+                f"job needs {cost} CPUs but the Docker host budget is {capacity}"
+            )
+        if len(occupied) + cost > capacity:
+            return False
+        # Persist intent before the first daemon write. Restart can recover even
+        # a partial allocation made before the queued-to-running transaction.
+        with self.db:
+            self.db.execute("UPDATE cpu_claims SET engine=? WHERE run_id=?", (engine, run_id))
+        if cpu_budget.reserve_cpus(run_id, cost, capacity, occupied):
+            return True
+        with self.db:
+            self.db.execute("UPDATE cpu_claims SET engine=NULL WHERE run_id=?", (run_id,))
+        return False
+
+    def _release_cpu_claim(self, record):
+        run_id = record["run_id"]
+        row = self.db.execute("SELECT engine FROM cpu_claims WHERE run_id=?", (run_id,)).fetchone()
+        if row is None:
+            return
+        if row["engine"] is not None:
+            engine, _ = cpu_budget.host_budget()
+            if engine != row["engine"]:
+                raise cpu_budget.BudgetError("Docker engine changed before CPU release")
+            cpu_budget.release_cpus(run_id)
+        with self.db:
+            self.db.execute("DELETE FROM cpu_claims WHERE run_id=?", (run_id,))
+        self.cpu_poll_after = 0
 
     def _finish_fixture(self, record, request):
         interrupted = self.stop.wait(request["fixture"]["delay_ms"] / 1000)
@@ -1350,14 +1453,14 @@ class Worker:
             self.save(record)
             self._release_finished_attempt(record)
 
-    def _fail_unclaimed(self, record):
+    def _fail_unclaimed(self, record, message="queued run is not executable"):
         record.update(
             state="failed",
             exit_code=None,
             started_at=now(),
             finished_at=now(),
             attempt_id=str(uuid.uuid4()),
-            error={"kind": "SETUP_FAILED", "message": "queued run is not executable"},
+            error={"kind": "SETUP_FAILED", "message": message[:512]},
             cleanup="confirmed_no_external_resources",
         )
         with self.db:
@@ -1376,6 +1479,10 @@ class Worker:
                 self._remove_workspace(attempt_root)
                 return
             except Exception as exc:
+                name = lease.snapshot()[1]
+                if name and owned_container_present(name):
+                    self._commit_lost(record, name)
+                    return
                 message = (
                     _error_text(exc)
                     if isinstance(
@@ -1395,8 +1502,11 @@ class Worker:
             self._finish_workflow(record["run_id"], outcome)
         finally:
             with self.guard:
-                if self.get(record["run_id"])["state"] in TERMINAL:
+                current = self.get(record["run_id"])
+                if current["state"] in TERMINAL:
                     self.live.pop(record["run_id"], None)
+                    if current["cleanup"] == "confirmed_no_external_resources":
+                        self._release_cpu_claim(current)
 
     def job_token_config(self):
         """Return mint settings when --app-key is set. This does not open the key."""
@@ -2141,6 +2251,10 @@ class Worker:
                     self.db.execute(
                         "INSERT INTO runs(id, submission_key, request, record, log) VALUES (?, ?, ?, ?, ?)",
                         (record["run_id"], key, normalized, canonical(record), b""),
+                    )
+                    self.db.execute(
+                        "INSERT INTO cpu_claims(run_id, cpus) VALUES (?,?)",
+                        (record["run_id"], cpu_budget.job_cpus(planned["plan"]["jobs"])),
                     )
                     if groups:
                         running_ids = self._apply_concurrency(record)
