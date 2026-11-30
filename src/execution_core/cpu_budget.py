@@ -5,7 +5,7 @@
 import json
 import re
 
-from .socket_lock import docker_invoke
+from .socket_lock import daemon_unreachable, docker_invoke
 
 JOB_CPUS = 2
 SERVICE_CPUS = 1
@@ -34,9 +34,11 @@ def job_cpus(jobs):
 
 def _docker(*args):
     try:
-        code, stdout, _ = docker_invoke(args, 10)
+        code, stdout, stderr = docker_invoke(args, 10)
         if code == 0:
             return stdout.decode().strip()
+        if daemon_unreachable(stderr):
+            raise BudgetError("Docker is unreachable; the worker cannot execute this run")
     except (OSError, UnicodeError):
         pass
     raise BudgetError("cannot verify the Docker host CPU budget")
