@@ -7,6 +7,7 @@ import contextlib
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
+import multiprocessing
 from pathlib import Path
 import queue
 import shutil
@@ -20,6 +21,8 @@ import unittest
 import uuid
 from unittest.mock import patch
 
+from execution_core.cpu_budget import host_budget, occupied_slots
+from execution_core.run import release_owned_container
 from execution_core.worker import Worker
 
 
@@ -34,6 +37,30 @@ jobs:
 """
 
 
+def _service_worker(repo, state, image, connection):
+    worker = Worker(repo, state, network="bridge", cap=1)
+    worker.start()
+    try:
+        request = {
+            "version": 1,
+            "submission_key": "service",
+            "workflow": ".github/workflows/test.yml",
+            "job_id": "build",
+            "event": {},
+            "image": image,
+        }
+        reply = worker.response(
+            json.dumps(
+                {"jsonrpc": "2.0", "id": 1, "method": "run.submit", "params": request}
+            ).encode()
+        )
+        connection.send(reply)
+        connection.close()
+        threading.Event().wait()
+    finally:
+        worker.close()
+
+
 class DockerGate:
     """Forward the real Docker CLI; a socket controls when job steps may execute."""
 
@@ -46,6 +73,7 @@ class DockerGate:
         self.held = {}
         self.names = set()
         self.started = queue.Queue()
+        self.capacity_checks = queue.Queue()
         self.stopped = queue.Queue()
         self.open = False
         self.done = threading.Event()
@@ -56,18 +84,30 @@ class DockerGate:
         wrapper = self.bin / "docker"
         wrapper.write_text(
             f"#!{sys.executable}\n"
-            "import json, os, re, socket, sys\n"
+            "import json, os, re, socket, subprocess, sys\n"
             "args = sys.argv[1:]\n"
+            "prefix = os.environ.get('TEST_CPU_SLOT_PREFIX')\n"
+            "if prefix and args[:1] == ['volume']:\n"
+            "    args = [v.replace('rookrunner-cpu-slot-', prefix) for v in args]\n"
+            "probe = prefix and args[:2] == ['volume', 'ls']\n"
+            "held = os.environ.get('TEST_UNRESOLVED_CONTAINER')\n"
+            "if held and args[:2] == ['ps', '-aq'] and 'label=rookrunner.owner=' + held in args:\n"
+            "    raise SystemExit(1)\n"
             "step = args[:2] == ['exec', '--workdir']\n"
             "stop = args[:1] == ['rm'] and '-f' in args\n"
-            "if step or stop:\n"
-            "    name = next(a for a in args if re.fullmatch(r'rookrunner-[0-9a-f]{16}', a))\n"
+            "stop = stop and any(re.fullmatch(r'rookrunner-[0-9a-f]{16}', a) for a in args)\n"
+            "if step or stop or probe:\n"
+            "    name = os.getppid() if probe else next(a for a in args if re.fullmatch(r'rookrunner-[0-9a-f]{16}', a))\n"
             "    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:\n"
             f"        sock.connect({str(self.path)!r})\n"
-            "        sock.sendall((json.dumps({'kind': 'step' if step else 'stop', 'name': name}) + '\\n').encode())\n"
+            "        sock.sendall((json.dumps({'kind': 'probe' if probe else 'step' if step else 'stop', 'name': name}) + '\\n').encode())\n"
             "        if step:\n"
             "            if sock.makefile('rb').readline() != b'go\\n':\n"
             "                raise SystemExit(91)\n"
+            "if probe:\n"
+            f"    result = subprocess.run([{docker!r}, *args], stdout=subprocess.PIPE)\n"
+            "    sys.stdout.buffer.write(result.stdout.replace(prefix.encode(), b'rookrunner-cpu-slot-'))\n"
+            "    raise SystemExit(result.returncode)\n"
             f"os.execv({docker!r}, [{docker!r}, *args])\n"
         )
         wrapper.chmod(0o755)
@@ -82,6 +122,10 @@ class DockerGate:
             with connection.makefile("rb") as stream:
                 row = json.loads(stream.readline(4096))
             name = row["name"]
+            if row["kind"] == "probe":
+                self.capacity_checks.put(name)
+                connection.close()
+                continue
             if row["kind"] == "stop":
                 self.stopped.put(name)
                 connection.close()
@@ -310,6 +354,145 @@ class WorkerParallelismTests(unittest.TestCase):
         self._succeeded(second, "second:")
         self._succeeded(third, "third:")
 
+    def test_service_claim_survives_worker_exit_until_restart_cleans_the_host(self):
+        # Other test processes can use this Docker daemon. Give the fixture its
+        # own volume names and leave three CPUs available inside that pool.
+        prefix = "rookrunner-test-" + uuid.uuid4().hex + "-"
+        _, capacity = host_budget()
+        if capacity < 3:
+            self.skipTest("service and job containers need three Docker CPUs")
+        with patch.dict(os.environ, {"TEST_CPU_SLOT_PREFIX": prefix}):
+            self._exercise_interrupted_service(prefix, capacity)
+
+    def _exercise_interrupted_service(self, prefix, capacity):
+        def volumes():
+            return subprocess.check_output(
+                [self.docker, "volume", "ls", "-q", "--filter", f"name=^{prefix}"],
+                text=True,
+            ).splitlines()
+
+        def clean_volumes():
+            names = volumes()
+            if names:
+                subprocess.run(
+                    [self.docker, "volume", "rm", *names], check=True, capture_output=True
+                )
+
+        self.addCleanup(clean_volumes)
+        for index in range(3, capacity):
+            subprocess.run(
+                [self.docker, "volume", "create", f"{prefix}{index}"],
+                check=True,
+                capture_output=True,
+            )
+        repo = self.root / "service-repo"
+        shutil.copytree(self.repo, repo)
+        workflow = repo / ".github/workflows/test.yml"
+        workflow.write_text(
+            WORKFLOW.replace(
+                "    steps:",
+                f"""    services:
+      helper:
+        image: {self.image}
+        command: sleep infinity
+    steps:""",
+            )
+        )
+        state = self.root / "service-state"
+
+        def remove_service_resources():
+            for owner in (state / "ownership").glob("*"):
+                release_owned_container(owner.read_text().strip(), docker=self.docker)
+
+        self.addCleanup(remove_service_resources)
+        context = multiprocessing.get_context("spawn")
+        received, sent = context.Pipe(duplex=False)
+        process = context.Process(target=_service_worker, args=(repo, state, self.image, sent))
+        process.start()
+        sent.close()
+        try:
+            self.assertTrue(received.poll(15))
+            submitted = received.recv()["result"]
+            service_job = self.gate.started.get(timeout=20)
+            self.assertEqual(len(volumes()), capacity)
+            services = subprocess.check_output(
+                [self.docker, "ps", "-q", "--filter", f"label=rookrunner.owner={service_job}"],
+                text=True,
+            ).splitlines()
+            self.assertEqual(len(services), 1)
+            self._start(cap=1)
+            plain = self._submit("plain")
+            process.kill()
+            process.join(timeout=10)
+            for _ in range(2):
+                while self.gate.capacity_checks.get(timeout=10) != os.getpid():
+                    pass
+            self.assertEqual(self._get(plain)["state"], "queued")
+            self.assertEqual(len(volumes()), capacity)
+            with patch.dict(os.environ, {"TEST_UNRESOLVED_CONTAINER": service_job}):
+                interrupted_worker = Worker(repo, state)
+                interrupted_worker.start()
+                try:
+                    interrupted = interrupted_worker.get(submitted["run_id"])
+                    self.assertEqual(interrupted["state"], "lost")
+                    self.assertEqual(interrupted["cleanup"], "unresolved")
+                    self.assertEqual(len(volumes()), capacity)
+                    self.assertEqual(self._get(plain)["state"], "queued")
+                finally:
+                    interrupted_worker.close()
+            resumed = Worker(repo, state, network="bridge")
+            resumed.start()
+            try:
+                interrupted = resumed.get(submitted["run_id"])
+                self.assertEqual(interrupted["state"], "lost")
+                self.assertEqual(interrupted["cleanup"], "confirmed_no_external_resources")
+                self.gate.started.get(timeout=15)
+                self.assertEqual(len(volumes()), capacity - 1)
+                self.assertFalse(
+                    subprocess.check_output(
+                        [
+                            self.docker,
+                            "ps",
+                            "-aq",
+                            "--filter",
+                            f"label=rookrunner.owner={service_job}",
+                        ]
+                    ).strip()
+                )
+                self.gate.release_all()
+                self._succeeded(plain, "plain:")
+            finally:
+                resumed.close()
+        finally:
+            if process.is_alive():
+                process.kill()
+                process.join(timeout=10)
+            received.close()
+            self.gate.release_all()
+            if self.worker is not None:
+                self.worker.close()
+
+    def test_legacy_queue_replans_service_cost_and_refuses_an_oversized_run(self):
+        self._start(cap=1)
+        path = self.repo / ".github/workflows/test.yml"
+        path.write_text(
+            WORKFLOW.replace(
+                "    steps:", f"    services:\n      db:\n        image: {self.image}\n    steps:"
+            )
+        )
+        with patch("execution_core.cpu_budget.host_budget", return_value=("fixture-engine", 2)):
+            with self.worker.guard:
+                run_id = self._submit("legacy")
+                with self.worker.db:
+                    self.worker.db.execute("DELETE FROM cpu_claims WHERE run_id=?", (run_id,))
+            result = self._terminal(run_id)
+        self.assertEqual(result["state"], "failed")
+        self.assertEqual(
+            result["error"]["message"], "job needs 3 CPUs but the Docker host budget is 2"
+        )
+        self.assertIsNone(result["exit_code"])
+        self.assertFalse(self.gate.names)
+
     def test_default_capacity_keeps_one_run_active(self):
         self._start(cap=None)
         first = self._submit("first")
@@ -392,6 +575,8 @@ class WorkerParallelismTests(unittest.TestCase):
         thread.start()
         try:
             self.assertEqual(self.gate.stopped.get(timeout=10), first_name)
+            # The run thread is still inside its step gate during cancellation.
+            self.assertEqual(list(occupied_slots().values()).count(first), 2)
             self.gate.release(first_name)
             result = results.get(timeout=30)
             self.assertEqual(result["state"], "cancelled", result)

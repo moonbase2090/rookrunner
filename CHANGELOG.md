@@ -25,6 +25,10 @@ This file does not reconstruct earlier milestones.
   directly when `sccache` cannot start in the image. `worker
   --no-compiler-cache` turns it off. The default `--package-cache-max-bytes`
   is 6 GiB (was 4 GiB), to leave room for compiler output.
+- Workers on the same Docker daemon now admit workflow runs against a shared
+  CPU budget. Each job reserves two CPUs plus one for each concurrent service.
+  Other repositories can use idle capacity up to their worker and placement
+  caps. The Docker daemon label `rookrunner.cpu-budget` can lower the limit.
 
 ## [0.1.30] - 2026-11-29
 

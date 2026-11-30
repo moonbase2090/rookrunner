@@ -32,17 +32,18 @@ def group_keys(record):
     return found
 
 
-def eligible(queued, running):
-    """Return the first queued run whose groups are not already running."""
+def eligible_runs(queued, running):
+    """Offer candidates in queue order, keeping earlier claims on a shared group."""
 
     blocked = set()
     for record in running:
         blocked |= group_keys(record)
     for record in queued:
-        if group_keys(record) & blocked:
+        groups = group_keys(record)
+        if groups & blocked:
             continue
-        return record
-    return None
+        yield record
+        blocked.update(groups)
 
 
 def decide(peers, new_run):
