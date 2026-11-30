@@ -15,7 +15,7 @@ import time
 import unittest
 
 from execution_core.cli import call
-from dockerutil import foreign_ids, foreign_named
+from dockerutil import foreign_ids, foreign_named, reconcile_worker_state
 from schema_support import validate_response, validator
 
 
@@ -118,13 +118,7 @@ class WorkflowRunTests(unittest.TestCase):
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.communicate(timeout=5)
-        names = subprocess.run(
-            ["docker", "ps", "-aq", "--filter", "name=rookrunner-"],
-            capture_output=True,
-            text=True,
-        )
-        for container in foreign_ids(names.stdout):
-            subprocess.run(["docker", "rm", "-f", container], capture_output=True)
+        reconcile_worker_state(self.repo, self.state)
         self.tmp.cleanup()
 
     def spawn(self, env=None, extra=None):
