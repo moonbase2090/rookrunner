@@ -6,8 +6,10 @@ The cache lives in the worker state directory, so it belongs to one host and
 one repository. A job gets the download caches of the package managers its
 workflows use: cargo's registry and git checkouts, pip, uv, npm, pnpm, yarn
 and the Go module cache, plus install directories for tools that `cargo
-install`, `pipx` and `uv tool` put on `PATH`. It never gets a build-output
-cache: `target/`, `node_modules/` and the Go build cache stay in the job.
+install`, `pipx` and `uv tool` put on `PATH`. `target/`, `node_modules/` and
+the Go build cache stay in the job. The one build-output cache is the compiler
+output directory of `compiler_cache`, which lives in the same unit and so
+follows every rule below.
 
 Cargo's two package cache lock files are shared on purpose. Cargo takes them
 before it reads or writes the registry, so concurrent jobs wait for each
@@ -37,7 +39,7 @@ from pathlib import Path
 
 CACHE_DIR = "package-cache"
 DEFAULT_MAX_AGE_SECONDS = 14 * 24 * 60 * 60
-DEFAULT_MAX_BYTES = 4 * 1024 * 1024 * 1024
+DEFAULT_MAX_BYTES = 6 * 1024 * 1024 * 1024
 DEFAULT_BRANCH_NAMESPACE = "default-branch"
 BRANCH_NAMESPACE = "branches"
 NAMESPACES = (DEFAULT_BRANCH_NAMESPACE, BRANCH_NAMESPACE)
@@ -61,6 +63,7 @@ _SHARED_DIRS = (
     "tools/bin",
     "tools/pipx",
     "tools/uv",
+    "sccache",
 )
 # Defaults a workflow may replace in its own `env`. The copy modes keep a job
 # from changing a cache file through a hardlink.

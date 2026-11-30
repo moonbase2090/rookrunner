@@ -1135,7 +1135,26 @@ def main():
         type=int,
         default=None,
         help="empty a package cache namespace larger than this before a job uses it "
-        "(default 4*1024**3)",
+        "(default 6*1024**3)",
+    )
+    worker.add_argument(
+        "--no-compiler-cache",
+        action="store_true",
+        help=(
+            "turn the compiler output cache off. On by default when sccache is "
+            "available: it is a directory of the package cache, so it follows the "
+            "same trust rules (forks, untrusted overrides and other repositories "
+            "get none), size limit and age limit."
+        ),
+    )
+    worker.add_argument(
+        "--compiler-cache-binary",
+        default=None,
+        help=(
+            "path to the sccache binary jobs use, mounted read-only. Default: the "
+            "sccache found on the worker's PATH. Without a usable binary, jobs run "
+            "without a compiler cache."
+        ),
     )
     plan = commands.add_parser(
         "storage-plan",
@@ -1667,6 +1686,8 @@ def main():
                     else args.package_cache_max_age_days * 24 * 60 * 60
                 ),
                 package_cache_max_bytes=args.package_cache_max_bytes,
+                compiler_cache=not args.no_compiler_cache,
+                compiler_cache_binary=args.compiler_cache_binary,
             )
             return
         if args.command == "describe":

@@ -1,0 +1,364 @@
+# SPDX-License-Identifier: MIT
+
+"""The compiler output cache: who gets it, what a job sees, and how it is shared."""
+
+import ast
+import os
+import shutil
+import stat
+import subprocess
+import tempfile
+import threading
+import unittest
+import uuid
+from pathlib import Path
+
+from execution_core.compiler_cache import (
+    CACHE_PATH,
+    TOOL_PATH,
+    WRAPPER_PATH,
+    CompilerCache,
+    drop_for_workflow_wrapper,
+    locate,
+)
+from execution_core.package_cache import (
+    BRANCH_NAMESPACE,
+    DEFAULT_BRANCH_NAMESPACE,
+    PackageCache,
+)
+from execution_core.run import run_job
+from execution_core.worker import Worker
+
+from test_package_cache import IMAGE_A, _clone
+from test_run import EVENT, _capture, _plan
+
+_FAKE = """\
+#!/bin/sh
+if [ "$1" = "--version" ]; then
+    {version}
+fi
+dir="${{SCCACHE_DIR:-/nowhere}}"
+name="$dir/entry-$$-$(date +%s%N)"
+printf '%s\\n' "$*" > "$name.tmp" && mv "$name.tmp" "$name"
+exec "$@"
+"""
+_VERSION_OK = 'echo "sccache 0.8.2"; exit 0'
+# Starts on the host and fails in a job container, where /github exists.
+_VERSION_BROKEN_IN_JOB = '[ -d /github ] && exit 1; echo "sccache 0.8.2"; exit 0'
+
+
+def _tool(directory, version=_VERSION_OK, mode=0o755):
+    path = Path(directory) / "sccache"
+    path.write_text(_FAKE.format(version=version))
+    path.chmod(mode)
+    return path
+
+
+class LocateTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="compiler-cache-")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.state = self.root / "state"
+
+    def test_a_usable_binary_gets_a_read_only_wrapper_that_falls_back_to_the_compiler(self):
+        found = locate(self.state, _tool(self.root))
+        self.assertIsInstance(found, CompilerCache)
+        mode = stat.S_IMODE(found.wrapper.stat().st_mode)
+        self.assertEqual(mode, 0o555)
+        text = found.wrapper.read_text()
+        self.assertIn(f'exec "{TOOL_PATH}" "$@"', text)
+        self.assertTrue(text.rstrip().endswith('exec "$@"'))
+        self.assertEqual(found.binary, Path(os.path.realpath(self.root / "sccache")))
+
+    def test_the_binary_is_found_on_the_path_when_the_operator_names_none(self):
+        tool = _tool(self.root)
+        self.assertIsNotNone(locate(self.state, None, find=lambda name: str(tool)))
+        self.assertIsNone(locate(self.state, None, find=lambda name: None))
+
+    def test_a_binary_that_cannot_be_trusted_or_does_not_run_gives_no_cache(self):
+        self.assertIsNone(locate(self.state, self.root / "missing"))
+        self.assertIsNone(locate(self.state, _tool(self.root, mode=0o644)))
+        self.assertIsNone(locate(self.state, _tool(self.root, mode=0o775)))
+        self.assertIsNone(locate(self.state, _tool(self.root, mode=0o757)))
+        self.assertIsNone(locate(self.state, _tool(self.root, version='echo "other 1.0"; exit 0')))
+        self.assertIsNone(
+            locate(self.state, _tool(self.root, version='echo "sccache 0.8"; exit 3'))
+        )
+        self.assertIsNone(locate(self.state, self.root))
+
+    def test_a_path_a_mount_option_cannot_carry_gives_no_cache(self):
+        folder = self.root / "a,b"
+        folder.mkdir()
+        self.assertIsNone(locate(self.state, _tool(folder)))
+
+    def test_the_mounts_are_read_only_and_the_defaults_name_the_wrapper_and_the_directory(self):
+        found = locate(self.state, _tool(self.root))
+        args = found.mount_args()
+        self.assertEqual(args[0::2], ["--mount", "--mount"])
+        self.assertEqual(
+            args[1::2],
+            [
+                f"type=bind,source={found.binary},destination={TOOL_PATH},readonly",
+                f"type=bind,source={found.wrapper},destination={WRAPPER_PATH},readonly",
+            ],
+        )
+        defaults = found.env_defaults()
+        self.assertEqual(defaults["RUSTC_WRAPPER"], WRAPPER_PATH)
+        self.assertEqual(defaults["CARGO_INCREMENTAL"], "0")
+        self.assertEqual(defaults["SCCACHE_DIR"], CACHE_PATH)
+        self.assertRegex(defaults["SCCACHE_CACHE_SIZE"], r"^\d+G$")
+
+    def test_a_workflow_wrapper_removes_every_compiler_cache_default_and_nothing_else(self):
+        defaults = {**CompilerCache.env_defaults(), "CI": "true"}
+        kept = drop_for_workflow_wrapper(defaults, [{}, {"CARGO_INCREMENTAL": "1"}])
+        self.assertEqual(kept, defaults)
+        for key in ("RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER"):
+            self.assertEqual(
+                drop_for_workflow_wrapper(defaults, [{}, {}, {key: "/bin/other"}]), {"CI": "true"}
+            )
+
+
+class WorkerTests(unittest.TestCase):
+    def test_the_worker_finds_the_binary_and_a_worker_without_the_package_cache_has_none(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tool = _tool(directory)
+            state = Path(directory) / "state"
+            clone = _clone(directory)
+            worker = Worker(clone, state, compiler_cache_binary=str(tool))
+            self.assertEqual(worker.compiler_cache.binary, Path(os.path.realpath(tool)))
+            for options in ({"compiler_cache": False}, {"package_cache": False}):
+                self.assertIsNone(
+                    Worker(clone, state, compiler_cache_binary=str(tool), **options).compiler_cache
+                )
+            self.assertIsNone(
+                Worker(
+                    clone, state, compiler_cache_binary=str(Path(directory) / "none")
+                ).compiler_cache
+            )
+            with self.assertRaises(ValueError):
+                Worker(clone, state, compiler_cache="yes")
+
+    def test_a_fork_an_override_and_a_foreign_event_get_no_cache_to_put_a_compiler_cache_in(self):
+        from test_package_cache import _pull, _push
+
+        digest = "sha256:" + IMAGE_A + "0" * 48
+        with tempfile.TemporaryDirectory() as directory:
+            worker = Worker(
+                _clone(directory),
+                Path(directory) / "state",
+                compiler_cache_binary=str(_tool(directory)),
+            )
+            self.assertIsNotNone(worker.compiler_cache)
+            main = _push("refs/heads/main")
+            self.assertIsNotNone(worker._acquire_package_cache(main, "push", {}, digest))
+            self.assertIsNone(
+                worker._acquire_package_cache(_pull(head_id=900), "pull_request", {}, digest)
+            )
+            self.assertIsNone(
+                worker._acquire_package_cache(main, "push", {"untrusted_override": True}, digest)
+            )
+            self.assertIsNone(worker._acquire_package_cache(main, "workflow_run", {}, digest))
+
+
+_IMAGE = "FROM python:3.12-slim\nENV CARGO_HOME=/opt/cargo\nRUN mkdir -m 0777 /opt/cargo\n"
+_COMPILE = """\
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          {
+            printf 'wrapper=%s\\n' "$RUSTC_WRAPPER"
+            printf 'incremental=%s\\n' "$CARGO_INCREMENTAL"
+            printf 'dir=%s\\n' "$SCCACHE_DIR"
+            printf 'size=%s\\n' "$SCCACHE_CACHE_SIZE"
+            if [ -n "$RUSTC_WRAPPER" ]; then
+              printf 'out=%s\\n' "$("$RUSTC_WRAPPER" echo compiled)"
+            fi
+            printf 'tool=%s\\n' "$([ -e /opt/rookrunner/sccache ] && echo mounted)"
+            printf 'entries=%s\\n' "$(ls "$SCCACHE_DIR" 2>/dev/null | grep -c '^entry-')"
+          } > "$GITHUB_WORKSPACE/seen.txt"
+"""
+_OWN_WRAPPER = _COMPILE.replace("on: push\n", "on: push\nenv:\n  RUSTC_WRAPPER: /usr/bin/env\n", 1)
+_OWN_INCREMENTAL = _COMPILE.replace("on: push\n", "on: push\nenv:\n  CARGO_INCREMENTAL: '1'\n", 1)
+_MANY = """\
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          for i in $(seq 1 25); do "$RUSTC_WRAPPER" true; done
+"""
+
+
+class JobTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if shutil.which("docker") is None:
+            raise AssertionError("Docker is required")
+        cls.image_root = tempfile.TemporaryDirectory(prefix="compiler-image-")
+        folder = Path(cls.image_root.name)
+        (folder / "Dockerfile").write_text(_IMAGE)
+        cls.tag = f"rookrunner-compiler-{uuid.uuid4().hex[:12]}"
+        subprocess.run(
+            ["docker", "build", "--quiet", "-t", cls.tag, folder], check=True, capture_output=True
+        )
+        cls.image = subprocess.run(
+            ["docker", "image", "inspect", "--format", "{{.Id}}", cls.tag],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    @classmethod
+    def tearDownClass(cls):
+        subprocess.run(["docker", "rmi", "-f", cls.tag], capture_output=True)
+        cls.image_root.cleanup()
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="compiler-job-")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.cache = PackageCache(self.root / "cache-state")
+        self.count = 0
+        self.lock = threading.Lock()
+        self.log = self.root / "docker-calls"
+        self.docker = self.root / "docker"
+        self.docker.write_text(
+            "#!/usr/bin/env python3\n"
+            "import subprocess, sys\n"
+            f"with open({str(self.log)!r}, 'a', encoding='utf-8') as handle:\n"
+            "    handle.write(repr(sys.argv[1:]) + '\\n')\n"
+            f"raise SystemExit(subprocess.call([{shutil.which('docker')!r}, *sys.argv[1:]]))\n"
+        )
+        self.docker.chmod(0o755)
+        self.addCleanup(self._remove_containers)
+        self.tool = locate(self.root / "tool-state", _tool(self.root))
+
+    def _remove_containers(self):
+        if not self.log.exists():
+            return
+        for line in self.log.read_text().splitlines():
+            call = ast.literal_eval(line)
+            if call[:1] == ["create"] and "--name" in call:
+                subprocess.run(
+                    ["docker", "rm", "-f", call[call.index("--name") + 1]], capture_output=True
+                )
+
+    def _job(self, workflow, mount, tool="default"):
+        with self.lock:
+            self.count += 1
+            root = self.root / f"job-{self.count}"
+            root.mkdir()
+        _repo, snapshot, digest, workspace = _capture(root, workflow)
+        result = run_job(
+            snapshot,
+            digest,
+            workspace,
+            _plan(workflow),
+            self.image,
+            EVENT,
+            docker=str(self.docker),
+            package_cache=mount,
+            compiler_cache=self.tool if tool == "default" else tool,
+        )
+        self.assertEqual(result["status"], "succeeded", result)
+        return workspace
+
+    def _seen(self, workspace):
+        pairs = (line.partition("=") for line in (workspace / "seen.txt").read_text().splitlines())
+        return {key: value for key, _sep, value in pairs}
+
+    def _mount(self, namespace=BRANCH_NAMESPACE):
+        return self.cache.acquire(namespace, IMAGE_A, 77)
+
+    def test_a_job_compiles_through_the_wrapper_and_the_cache_lands_in_its_unit(self):
+        mount = self._mount()
+        seen = self._seen(self._job(_COMPILE, mount))
+        self.assertEqual(seen["wrapper"], WRAPPER_PATH)
+        self.assertEqual(seen["incremental"], "0")
+        self.assertEqual(seen["dir"], CACHE_PATH)
+        self.assertEqual(seen["out"], "compiled")
+        self.assertEqual(seen["tool"], "mounted")
+        self.assertEqual(seen["entries"], "1")
+        entries = sorted((mount.shared / "sccache").glob("entry-*"))
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0].read_text().strip(), "echo compiled")
+
+    def test_a_later_job_sees_what_an_earlier_job_cached(self):
+        mount = self._mount()
+        self._job(_COMPILE, mount)
+        self.assertEqual(self._seen(self._job(_COMPILE, mount))["entries"], "2")
+
+    def test_the_two_namespaces_of_one_image_share_no_compiled_output(self):
+        branch = self._mount(BRANCH_NAMESPACE)
+        trunk = self._mount(DEFAULT_BRANCH_NAMESPACE)
+        self.assertNotEqual(branch.shared, trunk.shared)
+        self._job(_COMPILE, branch)
+        self._job(_COMPILE, branch)
+        self.assertEqual(self._seen(self._job(_COMPILE, trunk))["entries"], "1")
+        self.assertEqual(len(list((branch.shared / "sccache").glob("entry-*"))), 2)
+        self.assertEqual(len(list((trunk.shared / "sccache").glob("entry-*"))), 1)
+
+    def test_a_job_with_no_package_cache_gets_no_compiler_cache(self):
+        seen = self._seen(self._job(_COMPILE, None))
+        self.assertEqual(seen["wrapper"], "")
+        self.assertEqual(seen["dir"], "")
+        self.assertEqual(seen["tool"], "")
+        self.assertEqual(seen["entries"], "0")
+        self.assertEqual(list(self.cache.root.rglob("entry-*")), [])
+
+    def test_a_job_without_the_tool_gets_no_wrapper_and_the_package_cache_stays(self):
+        mount = self._mount()
+        seen = self._seen(self._job(_COMPILE, mount, tool=None))
+        self.assertEqual((seen["wrapper"], seen["incremental"], seen["dir"]), ("", "", ""))
+        self.assertEqual(seen["tool"], "")
+        self.assertEqual(list(mount.shared.glob("sccache/entry-*")), [])
+
+    def test_a_workflow_that_sets_its_own_wrapper_keeps_it_and_gets_no_other_default(self):
+        mount = self._mount()
+        seen = self._seen(self._job(_OWN_WRAPPER, mount))
+        self.assertEqual(seen["wrapper"], "/usr/bin/env")
+        self.assertEqual(seen["out"], "compiled")
+        self.assertEqual((seen["incremental"], seen["dir"], seen["size"]), ("", "", ""))
+        self.assertEqual(list((mount.shared / "sccache").glob("entry-*")), [])
+
+    def test_a_workflow_that_turns_incremental_back_on_keeps_that_and_still_runs(self):
+        mount = self._mount()
+        seen = self._seen(self._job(_OWN_INCREMENTAL, mount))
+        self.assertEqual(seen["incremental"], "1")
+        self.assertEqual(seen["wrapper"], WRAPPER_PATH)
+        self.assertEqual(seen["out"], "compiled")
+
+    def test_a_binary_that_cannot_start_in_the_image_never_fails_the_build(self):
+        broken = locate(self.root / "broken-state", _tool(self.root, _VERSION_BROKEN_IN_JOB))
+        self.assertIsNotNone(broken)
+        mount = self._mount()
+        seen = self._seen(self._job(_COMPILE, mount, tool=broken))
+        self.assertEqual(seen["out"], "compiled")
+        self.assertEqual(seen["entries"], "0")
+
+    def test_jobs_running_at_once_share_one_cache_without_losing_or_tearing_an_entry(self):
+        mount = self._mount()
+        errors = []
+
+        def run():
+            try:
+                self._job(_MANY, mount)
+            except BaseException as error:  # reported to the test thread below
+                errors.append(error)
+
+        threads = [threading.Thread(target=run) for _ in range(3)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(errors, [])
+        entries = list((mount.shared / "sccache").iterdir())
+        self.assertEqual(len(entries), 75)
+        self.assertEqual({entry.name.split("-")[0] for entry in entries}, {"entry"})
+        self.assertEqual({entry.read_text().strip() for entry in entries}, {"true"})
+        self.assertEqual(self._seen(self._job(_COMPILE, mount))["entries"], "76")
