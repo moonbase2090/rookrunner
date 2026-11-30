@@ -7,6 +7,11 @@ This file does not reconstruct earlier milestones.
 
 ## [Unreleased]
 
+- Workers on the same Docker daemon now admit workflow runs against a shared
+  CPU budget. Each job reserves two CPUs plus one for each concurrent service.
+  Other repositories can use idle capacity up to their worker and placement
+  caps. The Docker daemon label `rookrunner.cpu-budget` can lower the limit.
+
 ## [0.1.30] - 2026-11-29
 
 - The poll state file shrinks when it reaches its size limit, not after every

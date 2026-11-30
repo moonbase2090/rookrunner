@@ -12,6 +12,7 @@ import unittest
 
 from jsonschema import ValidationError
 
+from dockerutil import reconcile_worker_state
 from execution_core.cli import call
 from execution_core.plan import MAX_WORKFLOW_BYTES
 from execution_core.protocol import canonical
@@ -54,6 +55,7 @@ class WorkflowSubmitTests(unittest.TestCase):
             if process.poll() is None:
                 process.terminate()
             process.communicate(timeout=5)
+        reconcile_worker_state(self.repo, self.state)
         self.tmp.cleanup()
 
     def spawn(self):

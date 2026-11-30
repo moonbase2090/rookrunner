@@ -8,6 +8,7 @@ Controlled socket gates prove overlap without elapsed-time assertions.
 - `worker-slots` runs two jobs concurrently and keeps a third queued until a slot frees.
 - `worker-isolation` preserves each captured input and private attempt workspace.
 - `worker-shared-budget` refuses a second workspace when the worker can fit only one.
+- `host-cpu-budget` keeps a peer queued across process death and unresolved service cleanup.
 - `worker-group-slots` serializes a group while another group uses the spare slot.
 - `worker-slot-cancel` cancels one lease without stopping its peer.
 - `worker-slot-close` joins every slot before the database closes.
@@ -42,7 +43,7 @@ repository, image tag, and container it uses. It needs no operator credentials.
   uses `ROOKRUNNER_DOCKER_CONTEXT` or `default`, matching worker selection;
   inherited `DOCKER_CONTEXT` and `DOCKER_HOST` do not choose the proof engine.
 - Require exit 0 and aggregate `status` `succeeded` in `result.json`. Require
-  all twelve named cases to pass in `stderr`.
+  all fourteen named cases to pass in `stderr`.
   The proof saves the command, source digest, stdout, stderr, and terminal
   result outside the checkout. The `runs` directory holds observed overlap
   records and successful terminal records with their captured-source digests
@@ -51,6 +52,10 @@ repository, image tag, and container it uses. It needs no operator credentials.
   gates before either is released. A third run stays queued, then enters when
   one slot frees. The first two read different captured sources, and a marker
   placed in the first workspace cannot appear in the second.
+- In the shared-host case, a service and a job together reserve three CPUs.
+  Kill the service-backed worker, observe the peer stay queued through failed
+  cleanup, then require the peer to finish after restart removes the service.
+  This case needs at least three CPUs on the selected Docker engine.
 - All successful workflow cases must end `succeeded` with exit code 0 and the
   expected persisted log bytes. The cancellation case requires `cancelled` for
   its target and a successful peer. The shutdown case reads the durable rows

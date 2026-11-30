@@ -244,6 +244,7 @@ import tempfile
 import threading
 import time
 
+from .cpu_budget import JOB_CPUS, SERVICE_CPUS
 from .commands import ENV_NAME as _ENV_NAME
 from .node24 import BINARY as _NODE24_BINARY
 from .node24 import inspect_node24, node_version
@@ -316,7 +317,7 @@ from .plan import (
 )
 from .upload import NO_FILES_LINE, SARIF_NAME, UploadBook, UploadError, select_files, select_sarif
 from .protocol import canonical
-from .socket_lock import docker_subprocess_env
+from .socket_lock import daemon_unreachable, docker_subprocess_env
 from .verify import VerifyError, verify_snapshot
 
 # https://docs.github.com/en/actions/reference/workflow-cancellation-reference
@@ -366,8 +367,6 @@ _NETWORKS = {"bridge", "none"}
 # the memory value rather than Docker's default of twice that.
 _CONTAINER_MEMORY = "4g"
 _CONTAINER_PIDS = "1024"
-_JOB_CPUS = 2
-_SERVICE_CPUS = 1
 # Inside the job, the Docker client looks at this socket. GitHub's
 # permission error names the same path.
 # https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/monitor-and-troubleshoot#troubleshooting-containers-in-self-hosted-runners
@@ -505,10 +504,10 @@ def _soft_defaults():
     values = {
         "CI": "true",
         "HOME": _HOME,
-        "CARGO_BUILD_JOBS": str(_JOB_CPUS),
-        "NUM_JOBS": str(_JOB_CPUS),
-        "MAKEFLAGS": f"-j{_JOB_CPUS}",
-        "RAYON_NUM_THREADS": str(_JOB_CPUS),
+        "CARGO_BUILD_JOBS": str(JOB_CPUS),
+        "NUM_JOBS": str(JOB_CPUS),
+        "MAKEFLAGS": f"-j{JOB_CPUS}",
+        "RAYON_NUM_THREADS": str(JOB_CPUS),
     }
     values.update(attempt.get("cache_env") or {})
     socket_temp = attempt.get("socket_temp")
@@ -629,37 +628,17 @@ def _invoke_within(docker, args, cap, deadline):
         raise
 
 
-_DAEMON_MARKERS = (
-    "cannot connect to the docker daemon",
-    "is the docker daemon running",
-    "failed to connect to the docker api",
-)
-
-
-def _daemon_unreachable(stderr):
-    """True when Docker CLI output says the engine cannot be reached.
-
-    A dead engine otherwise surfaces as "image digest will not resolve",
-    which blames the caller pin. Name the engine instead.
-    """
-
-    if not isinstance(stderr, bytes | bytearray):
-        return False
-    text = bytes(stderr).decode("utf-8", errors="replace").lower()
-    return any(marker in text for marker in _DAEMON_MARKERS)
-
-
 def _resolve_image(docker, reference, digest, deadline, pull=True):
     code, stdout, stderr = _inspect(docker, reference, deadline)
     if code != 0 and reference != digest and pull:
         pull_code, _stdout, pull_stderr = _invoke_within(docker, ["pull", reference], 300, deadline)
         if pull_code != 0:
-            if _daemon_unreachable(pull_stderr):
+            if daemon_unreachable(pull_stderr):
                 _setup("Docker is unreachable; the worker cannot execute this run")
             _setup("image digest will not resolve")
         code, stdout, stderr = _inspect(docker, reference, deadline)
     if code != 0:
-        if _daemon_unreachable(stderr):
+        if daemon_unreachable(stderr):
             _setup("Docker is unreachable; the worker cannot execute this run")
         _setup("image digest will not resolve")
     try:
@@ -1721,7 +1700,7 @@ def _create_args(
         network,
         "--user",
         f"{os.getuid()}:{os.getgid()}",
-        *_limit_args(_JOB_CPUS),
+        *_limit_args(JOB_CPUS),
         *_job_isolation_args(passwordless_sudo, job_privileges),
     ]
     if oidc_host:
@@ -1862,13 +1841,15 @@ def _container_running(docker, name):
     """Return True, False, or None when no container has that name."""
 
     try:
-        code, stdout, _stderr = _invoke(
+        code, stdout, stderr = _invoke(
             docker, ["inspect", "--format", "{{.State.Running}}", name], 60
         )
     except (RunError, _Timeout):
         return True
     if code != 0:
-        return None
+        if b"no such object" in stderr.lower() or b"no such container" in stderr.lower():
+            return None
+        return True  # A failed inspection cannot confirm removal.
     return stdout.strip() == b"true"
 
 
@@ -1960,12 +1941,17 @@ def _network_exists(docker, network):
     if not _NETWORK_NAME.fullmatch(network or ""):
         return False
     try:
-        code, _stdout, _stderr = _invoke(
+        code, _stdout, stderr = _invoke(
             docker, ["network", "inspect", "--format", "{{.Name}}", network], 30
         )
     except (RunError, _Timeout):
         return True
-    return code == 0
+    if code == 0:
+        return True
+    message = stderr.lower()
+    return (
+        b"no such network" not in message and f"network {network} not found".encode() not in message
+    )
 
 
 def _drop_network(docker, network):
@@ -2031,7 +2017,7 @@ def _service_create_args(service_name, network_name, service, job_name):
         service["id"],
         "--label",
         f"rookrunner.owner={job_name}",
-        *_limit_args(_SERVICE_CPUS),
+        *_limit_args(SERVICE_CPUS),
         *_service_isolation_args(),
     ]
     for key in sorted(service.get("env") or {}):
