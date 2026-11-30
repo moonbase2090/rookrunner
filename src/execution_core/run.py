@@ -244,6 +244,7 @@ import tempfile
 import threading
 import time
 
+from . import compiler_cache as _compiler_cache
 from .commands import ENV_NAME as _ENV_NAME
 from .node24 import BINARY as _NODE24_BINARY
 from .node24 import inspect_node24, node_version
@@ -726,11 +727,13 @@ def _image_cargo_home(docker, reference, deadline):
     return None
 
 
-def _cache_mounts(docker, reference, deadline, package_cache):
+def _cache_mounts(docker, reference, deadline, package_cache, compiler_cache=None):
     """Return mounts, env defaults and PATH prefixes for the package cache.
 
     A host path the engine cannot pass to `--mount` turns the cache off. The
-    cargo parts mount only where the image says cargo keeps its home.
+    cargo parts mount only where the image says cargo keeps its home. The
+    compiler cache rides on the package cache: a job that has no package cache
+    has no compiler cache either.
     """
 
     if package_cache is None:
@@ -741,11 +744,15 @@ def _cache_mounts(docker, reference, deadline, package_cache):
     ):
         return [], {}, []
     home = _image_cargo_home(docker, reference, deadline)
-    return (
-        package_cache.mount_args(home),
-        package_cache.env_defaults(),
-        package_cache.path_prefixes(),
-    )
+    args = package_cache.mount_args(home)
+    env = package_cache.env_defaults()
+    if compiler_cache is not None and not any(
+        any(character in os.fspath(path) for character in ",\n\r\0")
+        for path in compiler_cache.host_paths()
+    ):
+        args += compiler_cache.mount_args()
+        env.update(compiler_cache.env_defaults())
+    return args, env, package_cache.path_prefixes()
 
 
 def runner_image_readiness(image):
@@ -933,13 +940,16 @@ def _defaults(body):
 
 
 def _merged_env(workflow, job, step, runtime, script_name, path_value, extra_reserved=None):
-    merged = {}
-    merged.update(_soft_defaults())
-    merged.update(_env_layer(workflow.get("env")))
-    merged.update(_env_layer(job.get("env")))
+    layers = [_env_layer(workflow.get("env")), _env_layer(job.get("env"))]
     if runtime is not None:
-        merged.update(runtime.env)
-    merged.update(_env_layer(step.get("env")))
+        layers.append(dict(runtime.env))
+    layers.append(_env_layer(step.get("env")))
+    merged = {}
+    # A workflow that names its own compiler wrapper keeps it, and then the
+    # engine's compiler-cache defaults do not apply to the step.
+    merged.update(_compiler_cache.drop_for_workflow_wrapper(_soft_defaults(), layers))
+    for layer in layers:
+        merged.update(layer)
     merged.update(_run_secret_env(step))
     if path_value is not None:
         merged["PATH"] = path_value
@@ -3018,6 +3028,7 @@ def run_job(
     token_clock=None,
     oidc=None,
     package_cache=None,
+    compiler_cache=None,
 ):
     """Run `plan` in one container identified by `image`.
 
@@ -3073,7 +3084,12 @@ def run_job(
     sets one. The package managers find them through default environment
     variables that a workflow may replace, and the install directories are on
     `PATH` from the first step. Omitted, the job sees neither the mounts nor
-    those defaults.
+    those defaults. `compiler_cache` is omitted, or a
+    `compiler_cache.CompilerCache`. It only counts for a job that has a
+    package cache: its `sccache` and a small wrapper are mounted read-only,
+    and `RUSTC_WRAPPER`, `CARGO_INCREMENTAL=0`, `SCCACHE_DIR` and
+    `SCCACHE_CACHE_SIZE` are defaults a workflow may replace. A workflow that
+    sets its own `RUSTC_WRAPPER` gets none of them.
     """
 
     if network not in _NETWORKS:
@@ -3141,7 +3157,7 @@ def run_job(
         )
         runner_dirs = _runner_dirs(workspace)
         cache_args, cache_env, cache_paths = _cache_mounts(
-            docker_bin, reference, deadline, package_cache
+            docker_bin, reference, deadline, package_cache, compiler_cache
         )
         account = None
         if runner_digest is not None and digest == runner_digest:
