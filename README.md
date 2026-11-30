@@ -67,6 +67,29 @@ room. To execute two runs simultaneously on that place, start its worker with
 `--cap 2` and give the place an admission cap of at least two. Preparation and
 state updates remain serialized; container execution overlaps.
 
+Workers sharing a Docker daemon also share its CPU budget. A workflow reserves
+2 CPUs for its job container and 1 for each service that can run alongside it.
+A closure runs its jobs in sequence, so the reservation uses the largest
+service set in that closure. A service uses no additional worker execution
+slot. Development fixtures do not reserve Docker CPUs.
+
+The default budget is the daemon's CPU count. To use fewer CPUs, set the
+Docker daemon label `rookrunner.cpu-budget=4` (for example, in the
+`labels` array of `daemon.json`). Every worker targeting that daemon reads
+the same limit. Jobs that fit wait in the queue until capacity is free.
+A job too large to fit even on an idle daemon fails before launch.
+
+To replace a one-job-per-repository limit on a four-CPU daemon, drain and
+upgrade all its workers, then set each worker and poll place cap to at least
+two. One repository can then use both job slots while its peers are idle.
+Drain the workers before changing the daemon budget or switching engines.
+
+The named Docker volumes `rookrunner-cpu-slot-*` are reservation records.
+Preserve them during Docker maintenance. After an interruption, restart the
+worker with its original state and Docker daemon. The worker releases capacity
+after it confirms job, service, and network cleanup. If cleanup fails, fix
+the Docker error and restart that worker to reconcile its reservation.
+
 ## Package caches
 
 A worker keeps a package download cache under its state directory, so it is
