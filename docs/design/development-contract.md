@@ -70,18 +70,27 @@ directories are written by root.
 
 The same unit holds a compiler output cache when the worker has an `sccache`
 binary (`worker --compiler-cache-binary`, else the worker's `PATH`; none means
-no compiler cache and no error). It is the `sccache` directory under the
-mounted `/github/cache`, so the namespace, image, repository binding, size
-limit, age limit, disk budget and freeing before a storage refusal are the
-package cache's, and a run with no package cache has none. The binary and a
-small wrapper script are bind-mounted read-only under `/opt/rookrunner`. The
-defaults `RUSTC_WRAPPER`, `CARGO_INCREMENTAL=0`, `SCCACHE_DIR` and
-`SCCACHE_CACHE_SIZE` are soft: a workflow that sets `RUSTC_WRAPPER` or
-`CARGO_BUILD_RUSTC_WRAPPER` in any env layer keeps its wrapper and receives
-none of the four. The wrapper runs the compiler itself when `sccache` does not
-start in the image. Concurrent jobs each run their own `sccache` server in
-their own container and share the directory, whose entries `sccache` writes
-atomically.
+no compiler cache and no error). The unit's `shared/sccache` directory is never
+mounted. `sccache` supports one server per directory, so each job gets a
+private directory `jobs/TOKEN` made of hard links to the unit's entries, bind
+mounted at `/github/cache/sccache` over the shared mount. When the job's
+status is succeeded or failed, and the budget watch did not stop it, the new
+plain files are linked into `shared/sccache` where no entry of that name exists
+(entries are named by content hash), read-only, links and special files are
+ignored and never followed, and the directory is trimmed to 3 GiB, oldest
+first, under a per-unit lock; the private directory is removed either way, and
+leftovers of a killed worker are removed when a unit has no users. The namespace, image, repository
+binding, size and age limits, disk budget and freeing before a storage refusal
+are the package cache's, and a run with no package cache has none. The binary
+and a small wrapper script are bind-mounted read-only under `/opt/rookrunner`.
+The defaults `RUSTC_WRAPPER`, `CARGO_INCREMENTAL=0`, `SCCACHE_DIR` and
+`SCCACHE_CACHE_SIZE` are soft and come from one filter for the shell and for
+step-condition `env`: a workflow that sets `RUSTC_WRAPPER` or
+`CARGO_BUILD_RUSTC_WRAPPER` in any env layer, or asks for incremental compilation
+(`CARGO_INCREMENTAL` or `CARGO_BUILD_INCREMENTAL` other than 0, a
+`CARGO_PROFILE_*_INCREMENTAL` of `true` or `1`, `incremental` in `RUSTFLAGS` or
+`CARGO_ENCODED_RUSTFLAGS`), keeps its settings and receives none of the four.
+The wrapper runs the compiler itself when `sccache` does not start in the image.
 
 If the merge ref is still not the expected one after those re-reads and its
 second parent is the head and its first parent is an ancestor of the listed

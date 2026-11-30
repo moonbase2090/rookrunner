@@ -31,6 +31,7 @@ import contextlib
 import errno
 import os
 import re
+import secrets
 import stat
 import subprocess
 import threading
@@ -48,6 +49,8 @@ CARGO_TOOLS_ROOT = f"{CACHE_ROOT}/cargo-tools"
 TOOLS_BIN = f"{CACHE_ROOT}/tools/bin"
 LOCK_FILES = (".package-cache", ".package-cache-mutate")
 _STAMP = ".last-used"
+JOBS_DIR = "jobs"
+COMPILER_DIR = "sccache"
 _PUSH_EVENTS = ("push", "schedule", "workflow_dispatch")
 _IMAGE = re.compile(r"[0-9a-f]{16}\Z")
 # Directories under the one `/github/cache` mount. Each is a download cache or
@@ -289,6 +292,7 @@ class PackageCache:
         self._clock = clock
         self._lock = threading.Lock()
         self._users = {}
+        self._unit_locks = {}
 
     def unit_path(self, namespace, image):
         if namespace not in NAMESPACES or not isinstance(image, str) or not _IMAGE.fullmatch(image):
@@ -314,6 +318,9 @@ class PackageCache:
                             self._discard_if_over(folder, image)
                         unit = self._open_child(folder, image, create=True)
                         try:
+                            if self._users.get(path, 0) == 0:
+                                # Private compiler directories of a killed worker.
+                                _remove_at(unit, JOBS_DIR)
                             self._prepare(unit)
                         finally:
                             os.close(unit)
@@ -377,6 +384,107 @@ class PackageCache:
                 return self.unit_path(namespace, image)
             finally:
                 self._close_idle()
+
+    def begin_compiler_job(self, mount):
+        """Give one job a private copy of the unit's compiler cache. Return its path.
+
+        `sccache` supports one server per directory, and every job runs its
+        own server, so no two jobs share a writable directory. The copy is
+        made of hard links, so it costs no data. Nothing the job does to it
+        reaches the unit until `finish_compiler_job` merges new entries.
+        """
+
+        token = secrets.token_hex(8)
+        unit = self._open_unit(mount)
+        try:
+            shared = self._open_child(unit, "shared", create=True)
+            try:
+                master = self._open_child(shared, COMPILER_DIR, create=True)
+            finally:
+                os.close(shared)
+            try:
+                jobs = self._open_child(unit, JOBS_DIR, create=True)
+                try:
+                    os.mkdir(token, 0o700, dir_fd=jobs)
+                    private = _open_dir(token, jobs)
+                    try:
+                        os.fchmod(private, 0o700)
+                        _link_tree(master, private)
+                    finally:
+                        os.close(private)
+                except BaseException:
+                    with contextlib.suppress(OSError):
+                        _remove_at(jobs, token)
+                    raise
+                finally:
+                    os.close(jobs)
+            finally:
+                os.close(master)
+        finally:
+            os.close(unit)
+        return mount.root / JOBS_DIR / token
+
+    def finish_compiler_job(self, mount, job_dir, merge, max_bytes):
+        """Remove a job's private compiler directory, keeping its new entries when `merge`.
+
+        New regular files are linked into the unit's directory when the unit
+        has no entry of that name, which is the whole content because an entry
+        is named by the hash of what it holds. Links, special files and
+        everything that is not a plain directory or file are ignored and
+        never followed. The directory is then trimmed, oldest entries first,
+        to `max_bytes`.
+        """
+
+        token = Path(job_dir).name
+        unit = self._open_unit(mount)
+        try:
+            jobs = self._open_child(unit, JOBS_DIR)
+            try:
+                if merge:
+                    with self._unit_lock(mount.root):
+                        self._merge(unit, jobs, token, max_bytes)
+            finally:
+                try:
+                    _remove_at(jobs, token)
+                finally:
+                    os.close(jobs)
+        finally:
+            os.close(unit)
+
+    def _merge(self, unit, jobs, token, max_bytes):
+        shared = self._open_child(unit, "shared", create=True)
+        try:
+            master = self._open_child(shared, COMPILER_DIR, create=True)
+        finally:
+            os.close(shared)
+        try:
+            private = _open_dir(token, jobs)
+            try:
+                _merge_tree(private, master)
+            finally:
+                os.close(private)
+            _trim_tree(master, max_bytes)
+        finally:
+            os.close(master)
+
+    def _unit_lock(self, root):
+        with self._lock:
+            return self._unit_locks.setdefault(root, threading.Lock())
+
+    def _open_unit(self, mount):
+        state = self._open_state()
+        try:
+            root = self._open_child(state, CACHE_DIR)
+            try:
+                folder = self._open_child(root, mount.namespace)
+                try:
+                    return self._open_child(folder, mount.image)
+                finally:
+                    os.close(folder)
+            finally:
+                os.close(root)
+        finally:
+            os.close(state)
 
     def _idle(self):
         """List idle caches as ``(namespace, image, stamp, folder descriptor)``.
@@ -540,6 +648,109 @@ class PackageCache:
                 os.close(unit)
         if size is None or size > self.max_bytes:
             _remove_at(folder, image)
+
+
+def _link_tree(source, target):
+    """Hard-link the plain files of ``source`` into ``target``, directories made anew.
+
+    Entries that are not plain files or directories are skipped. A name that
+    vanishes while the tree is walked, because a merge or a trim is running, is
+    skipped too.
+    """
+
+    for name in os.listdir(source):
+        try:
+            info = os.lstat(name, dir_fd=source)
+            if stat.S_ISDIR(info.st_mode):
+                os.mkdir(name, 0o700, dir_fd=target)
+                child_source = _open_dir(name, source)
+                try:
+                    child_target = _open_dir(name, target)
+                    try:
+                        _link_tree(child_source, child_target)
+                    finally:
+                        os.close(child_target)
+                finally:
+                    os.close(child_source)
+            elif stat.S_ISREG(info.st_mode):
+                os.link(name, name, src_dir_fd=source, dst_dir_fd=target, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+
+
+def _merge_tree(private, master):
+    """Link entries of a finished job's tree into the unit's tree where they are missing."""
+
+    for name in os.listdir(private):
+        info = os.lstat(name, dir_fd=private)
+        if stat.S_ISDIR(info.st_mode):
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(name, 0o700, dir_fd=master)
+            try:
+                child_master = _open_dir(name, master)
+            except OSError:
+                continue
+            try:
+                child_private = _open_dir(name, private)
+                try:
+                    _merge_tree(child_private, child_master)
+                finally:
+                    os.close(child_private)
+            finally:
+                os.close(child_master)
+        elif stat.S_ISREG(info.st_mode):
+            try:
+                os.link(name, name, src_dir_fd=private, dst_dir_fd=master, follow_symlinks=False)
+            except FileExistsError:
+                continue
+            # Read-only, so a later job that holds a link cannot change the bytes in place.
+            with contextlib.suppress(OSError):
+                os.chmod(name, 0o444, dir_fd=master)
+
+
+def _trim_tree(master, max_bytes):
+    """Remove the oldest plain files until the tree is no larger than ``max_bytes``."""
+
+    entries = []
+    _collect(master, (), entries, set())
+    total = sum(size for _mtime, size, _path in entries)
+    if total <= max_bytes:
+        return
+    for _mtime, size, path in sorted(entries):
+        if total <= max_bytes:
+            return
+        parent = os.dup(master)
+        try:
+            for part in path[:-1]:
+                child = _open_dir(part, parent)
+                os.close(parent)
+                parent = child
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(path[-1], dir_fd=parent)
+        except OSError:
+            continue
+        finally:
+            os.close(parent)
+        total -= size
+
+
+def _collect(descriptor, prefix, entries, seen):
+    for name in os.listdir(descriptor):
+        try:
+            info = os.lstat(name, dir_fd=descriptor)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISDIR(info.st_mode):
+            child = _open_dir(name, descriptor)
+            try:
+                _collect(child, (*prefix, name), entries, seen)
+            finally:
+                os.close(child)
+        elif stat.S_ISREG(info.st_mode):
+            identity = (info.st_dev, info.st_ino)
+            if identity not in seen:
+                seen.add(identity)
+                entries.append((info.st_mtime, info.st_size, (*prefix, name)))
 
 
 def _size_at(descriptor, seen=None):

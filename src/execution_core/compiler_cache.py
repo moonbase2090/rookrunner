@@ -12,6 +12,13 @@ namespaces never read each other's compiled output. Size, age pruning and
 freeing before a storage refusal are the package cache's, because the compiler
 cache is a directory of its unit.
 
+`sccache` supports one server per directory, and every job runs its own, so
+a job never uses the unit's directory itself. The worker gives each job a
+private directory made of hard links to the unit's entries, mounts that, and
+after the job links the entries the job added back into the unit (and trims
+the unit's directory to its size). Two jobs at once therefore never share a
+writable directory, and a job that is killed or cancelled adds nothing.
+
 The engine does not ship `sccache`. The operator names one binary, or the
 worker finds one on its `PATH`. The job sees it read-only. A worker without a
 usable binary runs jobs with no compiler cache and no error.
@@ -25,7 +32,10 @@ Everything the engine sets is a default a workflow may replace. A workflow
 that sets its own `RUSTC_WRAPPER` (or cargo's `CARGO_BUILD_RUSTC_WRAPPER`)
 keeps it, and then none of the compiler-cache defaults apply to that job.
 Incremental compilation is off by default, because `sccache` cannot cache an
-incremental crate. A workflow that turns it back on only loses the caching.
+incremental crate. A workflow that asks for it (`CARGO_INCREMENTAL` or
+`CARGO_BUILD_INCREMENTAL` other than 0, a `CARGO_PROFILE_*_INCREMENTAL` of
+`true` or `1`, or `incremental` in `RUSTFLAGS`) gets none of the defaults, as if
+it had set its own wrapper.
 """
 
 import contextlib
@@ -45,7 +55,8 @@ WRAPPER_PATH = f"{TOOL_ROOT}/rustc-wrapper"
 CACHE_PATH = f"{CACHE_ROOT}/sccache"
 DIRECTORY = "compiler-cache"
 WRAPPER_NAME = "rustc-wrapper"
-DEFAULT_CACHE_SIZE = "3G"
+CACHE_BYTES = 3 * 1024 * 1024 * 1024
+DEFAULT_CACHE_SIZE = f"{CACHE_BYTES // 1024**3}G"
 # A workflow that sets any of these chose its own wrapper.
 WORKFLOW_WRAPPER_KEYS = ("RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER")
 # Defaults the engine sets for a job that has the compiler cache.
@@ -77,15 +88,16 @@ class CompilerCache:
     def host_paths(self):
         return (self.binary, self.wrapper)
 
-    def mount_args(self):
+    def mount_args(self, job_dir):
+        """Mount options for the tool, the wrapper and the job's private directory."""
+
         args = []
-        for source, destination in ((self.binary, TOOL_PATH), (self.wrapper, WRAPPER_PATH)):
-            args.extend(
-                [
-                    "--mount",
-                    f"type=bind,source={source},destination={destination},readonly",
-                ]
-            )
+        for source, destination, mode in (
+            (self.binary, TOOL_PATH, ",readonly"),
+            (self.wrapper, WRAPPER_PATH, ",readonly"),
+            (job_dir, CACHE_PATH, ""),
+        ):
+            args.extend(["--mount", f"type=bind,source={source},destination={destination}{mode}"])
         return args
 
     @staticmethod
@@ -98,10 +110,33 @@ class CompilerCache:
         }
 
 
-def drop_for_workflow_wrapper(defaults, layers):
-    """Return `defaults` without the compiler-cache keys when a layer sets a wrapper."""
+_PROFILE_INCREMENTAL = re.compile(r"CARGO_PROFILE_[A-Z0-9_]+_INCREMENTAL\Z")
 
-    if not any(key in layer for layer in layers for key in WORKFLOW_WRAPPER_KEYS):
+
+def _requests_incremental(layer):
+    for key in ("CARGO_INCREMENTAL", "CARGO_BUILD_INCREMENTAL"):
+        if layer.get(key, "0") not in ("0", ""):
+            return True
+    for key, value in layer.items():
+        if _PROFILE_INCREMENTAL.fullmatch(key) and value in ("true", "1"):
+            return True
+    return any(
+        "incremental" in layer.get(key, "") for key in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS")
+    )
+
+
+def drop_for_workflow(defaults, layers):
+    """Return `defaults` without the compiler-cache keys when a layer opts out.
+
+    A layer opts out by setting its own wrapper or by asking for incremental
+    compilation. The shell environment and the `env` an expression sees come
+    from the same call, so they never differ.
+    """
+
+    chosen = any(key in layer for layer in layers for key in WORKFLOW_WRAPPER_KEYS) or any(
+        _requests_incremental(layer) for layer in layers
+    )
+    if not chosen:
         return defaults
     return {key: value for key, value in defaults.items() if key not in DEFAULT_KEYS}
 

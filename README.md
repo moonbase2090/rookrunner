@@ -96,10 +96,22 @@ above (namespace, runner image, repository binding, size limit, age limit,
 the disk budget and freeing before a storage refusal). A fork, an untrusted
 override or any run with no package cache gets none and writes none. The
 binary is read-only in the job and comes from `worker --compiler-cache-binary`
-or the worker's `PATH`; without one the jobs run as before. The job gets
-`RUSTC_WRAPPER`, `CARGO_INCREMENTAL=0`, `SCCACHE_DIR` and `SCCACHE_CACHE_SIZE`
-as defaults a workflow can replace. A workflow that sets its own `RUSTC_WRAPPER`
-(or `CARGO_BUILD_RUSTC_WRAPPER`) keeps it and gets none of them. The wrapper
+or the worker's `PATH`; without one the jobs run as before.
+
+`sccache` supports one server per directory and every job runs its own, so a
+job never uses the unit's directory itself. It gets a private directory made
+of hard links to the unit's entries. When the job ends by itself (it
+succeeded or failed; a cancelled or timed-out job adds nothing), the entries it
+added are linked into the unit and the unit's directory is trimmed to 3 GiB,
+oldest first. Jobs at once therefore never share a writable directory.
+
+The job gets `RUSTC_WRAPPER`, `CARGO_INCREMENTAL=0`, `SCCACHE_DIR` and
+`SCCACHE_CACHE_SIZE` as defaults a workflow can replace, in the shell and in
+step conditions alike. A workflow that sets its own `RUSTC_WRAPPER` (or
+`CARGO_BUILD_RUSTC_WRAPPER`) or asks for incremental compilation
+(`CARGO_INCREMENTAL` or `CARGO_BUILD_INCREMENTAL` other than 0, a
+`CARGO_PROFILE_*_INCREMENTAL` of `true` or `1`, or `incremental` in
+`RUSTFLAGS`) keeps its own settings and gets none of the four. The wrapper
 runs the compiler directly when `sccache` cannot start in the image, so the
 cache never fails a build. `worker --no-compiler-cache` turns it off. It is on
 by default.
