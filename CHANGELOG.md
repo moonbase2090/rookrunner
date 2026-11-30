@@ -7,6 +7,19 @@ This file does not reconstruct earlier milestones.
 
 ## [Unreleased]
 
+- A worker with an `sccache` binary gives trusted jobs a compiler output cache.
+  It is a directory of the package cache unit, so it has the same trust
+  namespaces, runner image key, repository binding, size and age limits, disk
+  budget accounting and freeing before a storage refusal; a fork, an untrusted
+  override or a run with no package cache gets none. The binary comes from
+  `worker --compiler-cache-binary` or the worker's `PATH`, is mounted read-only
+  with a small wrapper, and jobs run as before when there is none. `RUSTC_WRAPPER`,
+  `CARGO_INCREMENTAL=0`, `SCCACHE_DIR` and `SCCACHE_CACHE_SIZE` are defaults a
+  workflow can replace; a workflow that sets its own `RUSTC_WRAPPER` or
+  `CARGO_BUILD_RUSTC_WRAPPER` gets none of them. The wrapper runs the compiler
+  directly when `sccache` cannot start in the image. `worker
+  --no-compiler-cache` turns it off. The default `--package-cache-max-bytes`
+  is 6 GiB (was 4 GiB), to leave room for compiler output.
 ## [0.1.30] - 2026-11-29
 
 - The poll state file shrinks when it reaches its size limit, not after every

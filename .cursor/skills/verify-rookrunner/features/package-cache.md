@@ -10,6 +10,7 @@ job outside the trust boundary does not. The proof uses real containers.
 - `cache-lock` makes two concurrent jobs wait on cargo's package cache lock.
 - `cache-budget` counts the cache toward the disk budget and frees an idle cache before a run is refused.
 - `cache-age` removes a cache unused for the maximum age, never one in use.
+- `compiler-cache` mounts a read-only `sccache` and a wrapper, keeps the compiler output in the same unit, and leaves a workflow's own `RUSTC_WRAPPER` alone.
 
 ## How to get to it (user POV)
 
@@ -28,13 +29,18 @@ base image must be cached or downloadable.
 - Run the module with the checkout's interpreter:
 
   ```sh
-  PYTHONPATH=src:tests .venv/bin/python -m unittest test_package_cache
+  PYTHONPATH=src:tests .venv/bin/python -m unittest test_package_cache test_compiler_cache
   ```
 
 - Require `OK`. `JobCacheTests` run actual containers: a first job writes files
   into each cache and a second job, with a new workspace, reads them back; a
   job without the cache reads nothing; a second namespace reads nothing; a
   second job started while the first holds cargo's lock sees it held.
+- `test_compiler_cache` runs real containers with a stand-in `sccache`: the wrapper
+  and directory land in the unit, two namespaces share no entry, a job with no
+  package cache gets none, a workflow wrapper is kept, a binary that cannot start
+  in the image never fails the build, and three jobs at once lose no entry.
+  Set `ROOKRUNNER_DOCKER_CONTEXT` to the engine's context when it is not `default`.
 - To see it on a worker, start one with `--runner-image` set to an image that
   sets `CARGO_HOME`, submit two push-event jobs, and list
   `STATE/package-cache/default-branch/IMAGE_KEY/` between them.
@@ -43,7 +49,7 @@ base image must be cached or downloadable.
 
 - The cache is chosen from the stored event. A development fixture has no
   event, so it never gets one.
-- Build output is never cached. `target/`, `node_modules/` and the Go build cache
-  stay in the job.
+- `target/`, `node_modules/` and the Go build cache stay in the job. Compiler
+  output is cached only through `sccache`, in the unit's `sccache` directory.
 - Deleting a Go module cache needs the engine's removal, which makes read-only
   entries writable first. Do not remove it by hand while a job runs.
