@@ -3715,6 +3715,23 @@ class Pass:
                     continue
                 claimed = existing
             else:
+                if self._never_triggered(
+                    key, event_name, workflow, job_id, event, activity, changed, first, tested
+                ):
+                    self._skip(
+                        {
+                            "reason": "not_triggered",
+                            "event": event_name,
+                            "ref": ref,
+                            "workflow": workflow,
+                            "job_id": job_id,
+                            "key": key,
+                        }
+                    )
+                    self.result["submitted"].append(
+                        {"event": event_name, "ref": ref, "triggered": False}
+                    )
+                    continue
                 place = self._choose_place(job_id)
                 if place is None:
                     if self._capacity_pressure(job_id):
@@ -3765,6 +3782,41 @@ class Pass:
             if not self._finish_placed(claimed, place, params, event_name, ref, job_id):
                 return False
         return not self.budget.stopped
+
+    def _never_triggered(
+        self, key, event_name, workflow, job_id, event, activity, changed, first, tested
+    ):
+        """True when the workflow's ``on`` does not match this event.
+
+        The worker answers the same question after a job is placed and
+        returns ``triggered: false`` without running anything. Asking here
+        first keeps such a job out of the capacity queue and off the shared
+        clone: a push to a branch the workflow does not list would otherwise
+        wait behind real jobs and cost a checkout on a remote host each. Any
+        doubt (no workflow blob, an unreadable workflow, a rejected ``on``)
+        returns False and leaves the decision to the worker.
+        """
+
+        if event_name not in ("push", "pull_request"):
+            return False
+        try:
+            blob = _workflow_at(self.clone, workflow, tested)
+            if blob is None:
+                return False
+            params = self._placed_params(
+                key, event_name, workflow, job_id, event, activity, changed, first, None
+            )
+            return not submission_triggered(
+                workflow_on(blob),
+                event_name,
+                params["event"],
+                params.get("activity_type"),
+                params.get("changed_files", []),
+                params.get("commit_count"),
+                params.get("diff_unavailable", False),
+            )
+        except (PollError, PlanError, Fault, OSError, ValueError):
+            return False
 
     def _claims_this_host(self, entry):
         return entry.get("host") == self.ssh_host
