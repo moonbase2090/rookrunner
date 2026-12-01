@@ -3548,8 +3548,14 @@ class Pass:
         self._checkpoint()
         self._show_waiting(claimed)
 
-    def _finish_placed(self, claimed, place, params, event_name, ref, job_id):
-        """Submit one claimed job. False means the pending post did not finish."""
+    def _finish_placed(self, claimed, place, params, event_name, ref, job_id, waiting=None):
+        """Submit one claimed job. False means the pending post did not finish.
+
+        A call to a remote host that fails before the job has a run id does not
+        end the pass: the host is skipped for the rest of the pass and the claim
+        is released, back to its capacity wait (``waiting``) or, for a new job,
+        to a later pass.
+        """
 
         if not _place_allows_job(place, job_id):
             self.unplaced = True
@@ -3564,7 +3570,12 @@ class Pass:
             )
             return True
         self._bind(place)
-        self._place_checkout(claimed["tested_commit"])
+        try:
+            self._place_checkout(claimed["tested_commit"])
+        except PollError:
+            if place.get("ssh") is None:
+                raise
+            return self._host_failed(claimed, place, waiting)
         try:
             submitted = resubmit_after_setup_refusal(
                 self.caller, params, self.caller("run.submit", params)
@@ -3593,6 +3604,8 @@ class Pass:
                 )
                 self._skip({"reason": "blocked", "key": claimed["key"], "kind": exc.kind})
                 return True
+            if exc.kind == "WORKER_ERROR" and place.get("ssh") is not None:
+                return self._host_failed(claimed, place, waiting)
             raise
         if submitted.get("triggered") is False and "run_id" not in submitted:
             if "run_id" not in claimed:
@@ -3622,6 +3635,25 @@ class Pass:
         )
         return True
 
+    def _host_failed(self, claimed, place, waiting):
+        """Skip a remote host for the rest of the pass and release this job's claim."""
+
+        place["reachable"] = False
+        self._mark(place, "unreachable")
+        if "run_id" in claimed:
+            return True
+        if waiting is not None:
+            claimed.pop("host", None)
+            claimed["state"] = "discovered"
+            claimed["waiting"] = waiting
+        else:
+            self.state["submissions"] = [
+                item for item in self.state["submissions"] if item is not claimed
+            ]
+            self.unplaced = True
+        self._checkpoint()
+        return True
+
     def _admit_capacity(self):
         """Submit waiting jobs, oldest first, while a place has room."""
 
@@ -3646,11 +3678,11 @@ class Pass:
                 self._show_waiting(entry)
                 continue
             event_name = entry.get("event")
-            entry.pop("waiting", None)
+            kept = entry.pop("waiting", None)
             entry["host"] = place["name"]
             entry["state"] = "claimed"
             self._checkpoint()
-            if not self._finish_placed(entry, place, params, event_name, ref, job_id):
+            if not self._finish_placed(entry, place, params, event_name, ref, job_id, waiting=kept):
                 return False
         return True
 
