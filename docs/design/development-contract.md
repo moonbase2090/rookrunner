@@ -70,13 +70,15 @@ directories are written by root.
 
 The same unit holds a compiler output cache when the worker has an `sccache`
 binary (`worker --compiler-cache-binary`, else the worker's `PATH`; none means
-no compiler cache and no error). The unit's `shared/sccache` directory is never
+no compiler cache and no error). The unit's published copy, `compiler/sccache`, sits beside `shared` and is never
 mounted. `sccache` supports one server per directory, so each job gets a
-private directory `jobs/TOKEN` made of hard links to the unit's entries, bind
+private directory `jobs/TOKEN` of independent copies of the unit's entries (a
+copy-on-write clone where the file system has one, a byte copy otherwise), bind
 mounted at `/github/cache/sccache` over the shared mount. When the job's
 status is succeeded or failed, and the budget watch did not stop it, the new
-plain files are linked into `shared/sccache` where no entry of that name exists
-(entries are named by content hash), read-only, links and special files are
+plain files are copied into `compiler/sccache` under a temporary name and linked
+into place where no entry of that name exists (entries are named by content
+hash), read-only, links and special files are
 ignored and never followed, and the directory is trimmed to 3 GiB, oldest
 first, under a per-unit lock; the private directory is removed either way, and
 leftovers of a killed worker are removed when a unit has no users. The namespace, image, repository

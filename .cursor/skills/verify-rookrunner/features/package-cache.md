@@ -10,7 +10,7 @@ job outside the trust boundary does not. The proof uses real containers.
 - `cache-lock` makes two concurrent jobs wait on cargo's package cache lock.
 - `cache-budget` counts the cache toward the disk budget and frees an idle cache before a run is refused.
 - `cache-age` removes a cache unused for the maximum age, never one in use.
-- `compiler-cache` mounts a read-only `sccache` and a wrapper, gives each job a private directory of hard links that is merged back into the unit, and leaves a workflow's own `RUSTC_WRAPPER` or incremental setting alone.
+- `compiler-cache` mounts a read-only `sccache` and a wrapper, gives each job a private directory of independent copies that is merged back into the unit, and leaves a workflow's own `RUSTC_WRAPPER` or incremental setting alone.
 
 ## How to get to it (user POV)
 

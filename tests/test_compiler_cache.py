@@ -262,7 +262,7 @@ class PrivateDirectoryTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.cache = PackageCache(Path(self.temp.name) / "state")
         self.mount = self.cache.acquire(BRANCH_NAMESPACE, IMAGE_A, 77)
-        self.master = self.mount.shared / "sccache"
+        self.master = self.mount.compiler
 
     def _entry(self, name, data, age=0):
         path = self.master / name[:2] / name
@@ -271,15 +271,61 @@ class PrivateDirectoryTests(unittest.TestCase):
         os.utime(path, (time.time() - age, time.time() - age))
         return path
 
-    def test_a_job_gets_hard_links_to_the_entries_so_deleting_one_leaves_the_unit_whole(self):
+    def test_a_job_gets_independent_copies_so_changing_one_leaves_the_unit_whole(self):
         entry = self._entry("abcdef", b"object")
+        entry.chmod(0o444)
         job = self.cache.begin_compiler_job(self.mount)
         seeded = job / "ab" / "abcdef"
         self.assertEqual(seeded.read_bytes(), b"object")
-        self.assertEqual(os.stat(seeded).st_ino, entry.stat().st_ino)
-        seeded.unlink()
+        self.assertNotEqual(os.stat(seeded).st_ino, entry.stat().st_ino)
+        self.assertEqual(os.stat(seeded).st_nlink, 1)
+        # A job running as the file's owner can change the mode and the bytes in place.
+        seeded.chmod(0o644)
+        with seeded.open("r+b") as handle:
+            handle.write(b"OVERWRIT")
         self.assertEqual(entry.read_bytes(), b"object")
+        self.assertEqual(stat.S_IMODE(entry.stat().st_mode), 0o444)
         self.assertEqual(stat.S_IMODE(job.stat().st_mode), 0o700)
+
+    def test_the_unit_directory_is_outside_everything_a_job_mounts(self):
+        mounted = [
+            Path(part.split("source=")[1].split(",")[0])
+            for part in self.mount.mount_args("/cargo")
+            if "source=" in part
+        ]
+        job = self.cache.begin_compiler_job(self.mount)
+        mounted.append(job)
+        for source in mounted:
+            self.assertNotIn(self.master, (source, *source.parents), source)
+            self.assertFalse(
+                self.master.is_relative_to(source) or source.is_relative_to(self.master), source
+            )
+
+    def test_an_interrupted_job_leaves_published_entries_intact(self):
+        entry = self._entry("abcdef", b"object")
+        other = self._entry("cdefgh", b"second")
+        job = self.cache.begin_compiler_job(self.mount)
+        for name, directory in (("abcdef", "ab"), ("cdefgh", "cd")):
+            seeded = job / directory / name
+            seeded.chmod(0o644)
+            seeded.write_bytes(b"corrupted by an interrupted job")
+        # Not merged, as when the job was cancelled or timed out.
+        self.cache.finish_compiler_job(self.mount, job, False, 10**9)
+        self.assertEqual(entry.read_bytes(), b"object")
+        self.assertEqual(other.read_bytes(), b"second")
+        self.assertFalse(job.exists())
+
+    def test_a_merged_job_cannot_replace_an_entry_it_changed(self):
+        entry = self._entry("abcdef", b"object")
+        job = self.cache.begin_compiler_job(self.mount)
+        seeded = job / "ab" / "abcdef"
+        seeded.chmod(0o644)
+        seeded.write_bytes(b"corrupted")
+        self.cache.finish_compiler_job(self.mount, job, True, 10**9)
+        self.assertEqual(entry.read_bytes(), b"object")
+        self.assertEqual(
+            sorted(path.name for path in self.master.rglob("*") if path.is_file()), ["abcdef"]
+        )
 
     def test_two_jobs_get_two_directories(self):
         first = self.cache.begin_compiler_job(self.mount)
@@ -438,7 +484,7 @@ class JobTests(unittest.TestCase):
         self.assertEqual(seen["out"], "compiled")
         self.assertEqual(seen["tool"], "mounted")
         self.assertEqual(seen["entries"], "1")
-        entries = sorted((mount.shared / "sccache").glob("entry-*"))
+        entries = sorted((mount.compiler).glob("entry-*"))
         self.assertEqual(len(entries), 1)
         self.assertEqual(entries[0].read_text().strip(), "echo compiled")
 
@@ -454,8 +500,8 @@ class JobTests(unittest.TestCase):
         self._job(_COMPILE, branch)
         self._job(_COMPILE, branch)
         self.assertEqual(self._seen(self._job(_COMPILE, trunk))["entries"], "1")
-        self.assertEqual(len(list((branch.shared / "sccache").glob("entry-*"))), 2)
-        self.assertEqual(len(list((trunk.shared / "sccache").glob("entry-*"))), 1)
+        self.assertEqual(len(list((branch.compiler).glob("entry-*"))), 2)
+        self.assertEqual(len(list((trunk.compiler).glob("entry-*"))), 1)
 
     def test_a_job_with_no_package_cache_gets_no_compiler_cache(self):
         seen = self._seen(self._job(_COMPILE, None))
@@ -470,7 +516,7 @@ class JobTests(unittest.TestCase):
         seen = self._seen(self._job(_COMPILE, mount, tool=None))
         self.assertEqual((seen["wrapper"], seen["incremental"], seen["dir"]), ("", "", ""))
         self.assertEqual(seen["tool"], "")
-        self.assertEqual(list(mount.shared.glob("sccache/entry-*")), [])
+        self.assertEqual(list(mount.compiler.glob("entry-*")), [])
 
     def test_a_workflow_that_sets_its_own_wrapper_keeps_it_and_gets_no_other_default(self):
         mount = self._mount()
@@ -478,7 +524,7 @@ class JobTests(unittest.TestCase):
         self.assertEqual(seen["wrapper"], "/usr/bin/env")
         self.assertEqual(seen["out"], "compiled")
         self.assertEqual((seen["incremental"], seen["dir"], seen["size"]), ("", "", ""))
-        self.assertEqual(list((mount.shared / "sccache").glob("entry-*")), [])
+        self.assertEqual(list((mount.compiler).glob("entry-*")), [])
 
     def test_a_workflow_that_asks_for_incremental_compilation_gets_none_of_the_defaults(self):
         mount = self._mount()
@@ -486,7 +532,7 @@ class JobTests(unittest.TestCase):
         self.assertEqual(seen["incremental"], "1")
         self.assertEqual((seen["wrapper"], seen["dir"], seen["size"]), ("", "", ""))
         self.assertNotIn("out", seen)
-        self.assertEqual(list((mount.shared / "sccache").glob("entry-*")), [])
+        self.assertEqual(list((mount.compiler).glob("entry-*")), [])
 
     def test_a_step_condition_sees_the_same_defaults_as_the_shell(self):
         mount = self._mount()
@@ -527,12 +573,12 @@ class JobTests(unittest.TestCase):
         self.assertEqual(errors, [])
         # No job wrote into the unit's directory or into another job's.
         self.assertEqual(len(set(private)), 3)
-        self.assertEqual(list((mount.shared / "sccache").iterdir()), [])
+        self.assertEqual(list((mount.compiler).iterdir()), [])
         for job_dir in private:
             self.assertEqual(len(list(job_dir.iterdir())), 25)
         for job_dir in private:
             self.cache.finish_compiler_job(mount, job_dir, True, 10**12)
-        entries = list((mount.shared / "sccache").iterdir())
+        entries = list((mount.compiler).iterdir())
         self.assertEqual(len(entries), 75)
         self.assertEqual({entry.read_text().strip() for entry in entries}, {"true"})
         self.assertEqual(list((mount.root / "jobs").iterdir()), [])
@@ -542,12 +588,12 @@ class JobTests(unittest.TestCase):
         mount = self._mount()
         workspace = self._job(_COMPILE, mount, keep=True)
         self.assertEqual(self._seen(workspace)["entries"], "1")
-        self.assertEqual(list((mount.shared / "sccache").iterdir()), [])
+        self.assertEqual(list((mount.compiler).iterdir()), [])
         self.cache.finish_compiler_job(mount, self.job_dir, False, 10**12)
-        self.assertEqual(list((mount.shared / "sccache").iterdir()), [])
+        self.assertEqual(list((mount.compiler).iterdir()), [])
         self.assertFalse(self.job_dir.exists())
         self._job(_COMPILE, mount, merge=True)
-        self.assertEqual(len(list((mount.shared / "sccache").iterdir())), 1)
+        self.assertEqual(len(list((mount.compiler).iterdir())), 1)
 
     def test_a_link_a_job_plants_in_its_directory_is_never_followed_or_merged(self):
         mount = self._mount()
@@ -555,7 +601,7 @@ class JobTests(unittest.TestCase):
         outside.mkdir()
         workspace = self._job(_PLANT, mount)
         self.assertEqual(list(outside.iterdir()), [])
-        master = mount.shared / "sccache"
+        master = mount.compiler
         names = {str(path.relative_to(master)) for path in master.rglob("*")}
         self.assertIn("ab/plain", names)
         self.assertNotIn("evil", names)
@@ -580,6 +626,13 @@ jobs:
           "$RUSTC_WRAPPER" rustc --crate-type=lib --crate-name=shared --edition=2021 --emit=link --out-dir=out shared.rs
           /opt/rookrunner/sccache --show-stats > stats.txt
 """
+
+
+def _counter(text, name):
+    """The number on the `name` line of an `sccache --show-stats` report, or None."""
+
+    found = re.search(rf"^{re.escape(name)}\s+(\d+)\s*$", text, re.MULTILINE)
+    return int(found.group(1)) if found else None
 
 
 @unittest.skipUnless(
@@ -657,10 +710,21 @@ class RealServerTests(unittest.TestCase):
         for thread in threads:
             thread.join()
         self.assertEqual(errors, [])
+        self.assertEqual(len(stats), 4)
         for text in stats:
-            self.assertRegex(text, r"Cache errors\s+0|Compile requests")
-            self.assertNotRegex(text, r"Cache write errors\s+[1-9]")
-        later = self._run(mount, "j0")
-        hits = re.search(r"Cache hits\s+(\d+)", later)
-        self.assertIsNotNone(hits, later)
-        self.assertGreaterEqual(int(hits.group(1)), 7, later)
+            # Every request was seen, and no counter that names a failure moved.
+            self.assertEqual(_counter(text, "Compile requests"), 7, text)
+            for name in (
+                "Cache errors",
+                "Cache read errors",
+                "Cache write errors",
+                "Cache timeouts",
+                "Compilation failures",
+                "Non-cacheable compilations",
+            ):
+                self.assertEqual(_counter(text, name), 0, f"{name}\n{text}")
+        # Every contributor's own distinct output is reused, not only the first one's.
+        for tag in ("j0", "j1", "j2", "j3"):
+            later = self._run(mount, tag)
+            self.assertEqual(_counter(later, "Cache hits"), 7, f"{tag}\n{later}")
+            self.assertEqual(_counter(later, "Cache misses"), 0, f"{tag}\n{later}")
