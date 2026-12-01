@@ -1053,6 +1053,93 @@ class PlacementTests(unittest.TestCase):
         self.assertNotIn("run_id", kept)
         self.assertIsInstance(kept["claimed_at"], str)
 
+    def _remote_place(self, name, worker, fail_submit):
+        os.environ["SSH_REMOTE_PATH"] = "/remote/worker"
+        os.environ["SSH_LOCAL_PATH"] = str(worker.repository)
+        base = self._caller(worker, repository="/remote/worker")
+        calls = {"submit": 0}
+
+        def caller(method, params):
+            if method == "run.submit":
+                calls["submit"] += 1
+                if fail_submit["on"]:
+                    if fail_submit.get("lose_response"):
+                        base(method, params)
+                    raise PollError("WORKER_ERROR", "worker ssh call failed")
+            return base(method, params)
+
+        return self._place(name, worker, ssh="worker-host", caller=caller), calls
+
+    def _pinned(self):
+        return [
+            item
+            for item in self._saved()["submissions"]
+            if "waiting" in item and item["waiting"].get("pin") == "alpha"
+        ]
+
+    def test_a_failed_host_call_does_not_end_the_pass(self):
+        alpha = self._worker("alpha")
+        beta = self._worker("beta")
+        fail = {"on": True}
+        remote, calls = self._remote_place("alpha", alpha, fail)
+        result = self._poll([remote, self._place("beta", beta)], jobs=[JOB, LINT])
+        self.assertEqual(calls["submit"], 1)
+        self.assertIn({"reason": "unreachable", "host": "alpha"}, result["skipped"])
+        self.assertEqual(self._runs(alpha), 0)
+        self.assertEqual(self._runs(beta), 1)
+        self.assertEqual([item["host"] for item in result["submitted"]], ["beta"])
+        for entry in self._saved()["submissions"]:
+            self.assertTrue("run_id" in entry or entry["waiting"]["pin"] == "alpha")
+        self.assertEqual(len(self._pinned()), 1)
+
+        fail["on"] = False
+        again = self._poll([remote, self._place("beta", beta)], jobs=[JOB, LINT])
+        self.assertEqual(self._runs(alpha), 1)
+        self.assertEqual(self._runs(beta), 1)
+        self.assertEqual(again["submitted"][0]["host"], "alpha")
+        self.assertEqual(self._pinned(), [])
+
+    def test_a_submit_whose_answer_was_lost_is_never_sent_to_another_worker(self):
+        alpha = self._worker("alpha")
+        beta = self._worker("beta")
+        fail = {"on": True, "lose_response": True}
+        remote, _calls = self._remote_place("alpha", alpha, fail)
+        self._poll([remote, self._place("beta", beta)], jobs=[JOB, LINT])
+        self.assertEqual(self._runs(alpha), 1)
+        self.assertEqual(self._runs(beta), 1)
+        key = self._pinned()[0]["key"]
+
+        fail["on"] = False
+        again = self._poll([remote, self._place("beta", beta)], jobs=[JOB, LINT])
+        self.assertEqual(self._runs(alpha), 1)
+        self.assertEqual(self._runs(beta), 1)
+        self.assertEqual(again["submitted"][0]["host"], "alpha")
+        entry = next(item for item in self._saved()["submissions"] if item["key"] == key)
+        self.assertEqual(entry["host"], "alpha")
+        self.assertIn("run_id", entry)
+
+    def test_a_job_that_waited_stays_pinned_to_the_host_that_failed(self):
+        alpha = self._worker("alpha")
+        filled = self._fill(alpha)
+        fail = {"on": True}
+        remote, calls = self._remote_place("alpha", alpha, fail)
+        first = self._poll([remote])
+        self.assertEqual(first["submitted"], [])
+        since = first["waiting"][0]["since"]
+        self._succeed(alpha, filled)
+        second = self._poll([remote])
+        self.assertEqual(calls["submit"], 1)
+        self.assertIn({"reason": "unreachable", "host": "alpha"}, second["skipped"])
+        waiting = self._pinned()
+        self.assertEqual(len(waiting), 1)
+        self.assertNotIn("host", waiting[0])
+        self.assertNotIn("run_id", waiting[0])
+        self.assertEqual(waiting[0]["waiting"]["since"], since)
+        fail["on"] = False
+        third = self._poll([remote])
+        self.assertEqual(self._runs(alpha), 2)
+        self.assertEqual(third["submitted"][0]["host"], "alpha")
+
     def test_a_repository_mismatch_uses_the_next_place(self):
         alpha = self._worker("alpha", origin="https://github.com/other/name.git")
         beta = self._worker("beta")

@@ -3548,8 +3548,16 @@ class Pass:
         self._checkpoint()
         self._show_waiting(claimed)
 
-    def _finish_placed(self, claimed, place, params, event_name, ref, job_id):
-        """Submit one claimed job. False means the pending post did not finish."""
+    def _finish_placed(self, claimed, place, params, event_name, ref, job_id, waiting=None):
+        """Submit one claimed job. False means the pending post did not finish.
+
+        A call to a remote host that fails does not end the pass: the host is
+        skipped for the rest of the pass. A checkout that failed never reached
+        the worker, so the claim is released, back to its capacity wait
+        (``waiting``) or, for a new job, to a later pass. A submit that failed
+        may still have created the run, so the claim stays on that host: a
+        later pass submits the same key there and gets that run back.
+        """
 
         if not _place_allows_job(place, job_id):
             self.unplaced = True
@@ -3564,7 +3572,12 @@ class Pass:
             )
             return True
         self._bind(place)
-        self._place_checkout(claimed["tested_commit"])
+        try:
+            self._place_checkout(claimed["tested_commit"])
+        except PollError:
+            if place.get("ssh") is None:
+                raise
+            return self._host_failed(claimed, place, waiting, ref, params, release=True)
         try:
             submitted = resubmit_after_setup_refusal(
                 self.caller, params, self.caller("run.submit", params)
@@ -3593,6 +3606,8 @@ class Pass:
                 )
                 self._skip({"reason": "blocked", "key": claimed["key"], "kind": exc.kind})
                 return True
+            if exc.kind == "WORKER_ERROR" and place.get("ssh") is not None:
+                return self._host_failed(claimed, place, waiting, ref, params, release=False)
             raise
         if submitted.get("triggered") is False and "run_id" not in submitted:
             if "run_id" not in claimed:
@@ -3622,6 +3637,60 @@ class Pass:
         )
         return True
 
+    def _host_failed(self, claimed, place, waiting, ref, params, release):
+        """Skip a remote host for the rest of the pass and settle this job's claim.
+
+        A released claim goes back to its capacity wait, or to a later pass for a
+        new job. A kept claim becomes a capacity wait pinned to this host, so the
+        same key is submitted there and never to another worker.
+        """
+
+        place["reachable"] = False
+        self._mark(place, "unreachable")
+        if "run_id" in claimed:
+            return True
+        if release:
+            if waiting is not None:
+                claimed.pop("host", None)
+                claimed["state"] = "discovered"
+                claimed["waiting"] = waiting
+            else:
+                self.state["submissions"] = [
+                    item for item in self.state["submissions"] if item is not claimed
+                ]
+                self.unplaced = True
+        else:
+            kept = (
+                dict(waiting)
+                if waiting is not None
+                else {
+                    "since": self.clock.isoformat(),
+                    "reason": "capacity",
+                    "ref": ref,
+                    "request": params,
+                }
+            )
+            kept["pin"] = place["name"]
+            claimed.pop("host", None)
+            claimed["state"] = "discovered"
+            claimed["waiting"] = kept
+        self._checkpoint()
+        return True
+
+    def _pinned_place(self, name, job_id):
+        """The place a pinned wait must use, or None while it cannot take the job."""
+
+        place = self._place_for(name)
+        if (
+            place is None
+            or not _place_allows_job(place, job_id)
+            or place["skip"] not in (None, "host_full")
+            or not place["reachable"]
+        ):
+            return None
+        # A full host is fine: the same key returns the run it may already hold.
+        return place
+
     def _admit_capacity(self):
         """Submit waiting jobs, oldest first, while a place has room."""
 
@@ -3641,16 +3710,21 @@ class Pass:
                 continue
             params = dict(request)
             job_id = params.get("job_id")
-            place = self._choose_place(job_id)
+            pin = waiting.get("pin")
+            place = (
+                self._pinned_place(pin, job_id)
+                if isinstance(pin, str)
+                else self._choose_place(job_id)
+            )
             if place is None:
                 self._show_waiting(entry)
                 continue
             event_name = entry.get("event")
-            entry.pop("waiting", None)
+            kept = entry.pop("waiting", None)
             entry["host"] = place["name"]
             entry["state"] = "claimed"
             self._checkpoint()
-            if not self._finish_placed(entry, place, params, event_name, ref, job_id):
+            if not self._finish_placed(entry, place, params, event_name, ref, job_id, waiting=kept):
                 return False
         return True
 
