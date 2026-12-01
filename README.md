@@ -122,10 +122,11 @@ binary is read-only in the job and comes from `worker --compiler-cache-binary`
 or the worker's `PATH`; without one the jobs run as before.
 
 `sccache` supports one server per directory and every job runs its own, so a
-job never uses the unit's directory itself. It gets a private directory made
-of hard links to the unit's entries. When the job ends by itself (it
+job never uses the unit's directory itself. It gets a private directory of
+independent copies of the unit's entries, so nothing it does to them, even to a
+file's mode, reaches the unit, which is never mounted. When the job ends by itself (it
 succeeded or failed; a cancelled or timed-out job adds nothing), the entries it
-added are linked into the unit and the unit's directory is trimmed to 3 GiB,
+added are copied into the unit and the unit's directory is trimmed to 3 GiB,
 oldest first. Jobs at once therefore never share a writable directory.
 
 The job gets `RUSTC_WRAPPER`, `CARGO_INCREMENTAL=0`, `SCCACHE_DIR` and

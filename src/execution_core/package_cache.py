@@ -50,6 +50,9 @@ TOOLS_BIN = f"{CACHE_ROOT}/tools/bin"
 LOCK_FILES = (".package-cache", ".package-cache-mutate")
 _STAMP = ".last-used"
 JOBS_DIR = "jobs"
+# The unit's published compiler cache. It sits beside `shared`, never inside the
+# directory a job mounts, so only the engine writes it.
+COMPILER_STORE = "compiler"
 COMPILER_DIR = "sccache"
 _PUSH_EVENTS = ("push", "schedule", "workflow_dispatch")
 _IMAGE = re.compile(r"[0-9a-f]{16}\Z")
@@ -66,7 +69,6 @@ _SHARED_DIRS = (
     "tools/bin",
     "tools/pipx",
     "tools/uv",
-    "sccache",
 )
 # Defaults a workflow may replace in its own `env`. The copy modes keep a job
 # from changing a cache file through a hardlink.
@@ -206,6 +208,7 @@ class CacheMount:
         self.image = image
         self.root = root
         self.shared = root / "shared"
+        self.compiler = root / COMPILER_STORE / COMPILER_DIR
         self.registry = root / "registry"
         self.git = root / "git"
         self.locks = tuple(root / name for name in LOCK_FILES)
@@ -389,19 +392,16 @@ class PackageCache:
         """Give one job a private copy of the unit's compiler cache. Return its path.
 
         `sccache` supports one server per directory, and every job runs its
-        own server, so no two jobs share a writable directory. The copy is
-        made of hard links, so it costs no data. Nothing the job does to it
-        reaches the unit until `finish_compiler_job` merges new entries.
+        own server, so no two jobs share a writable directory. The files are
+        independent copies, not links, so nothing a job does to one can reach
+        the unit's own files, whatever it does to the file's contents or mode.
+        A new entry reaches the unit only when `finish_compiler_job` merges it.
         """
 
         token = secrets.token_hex(8)
         unit = self._open_unit(mount)
         try:
-            shared = self._open_child(unit, "shared", create=True)
-            try:
-                master = self._open_child(shared, COMPILER_DIR, create=True)
-            finally:
-                os.close(shared)
+            master = self._open_master(unit)
             try:
                 jobs = self._open_child(unit, JOBS_DIR, create=True)
                 try:
@@ -409,7 +409,7 @@ class PackageCache:
                     private = _open_dir(token, jobs)
                     try:
                         os.fchmod(private, 0o700)
-                        _link_tree(master, private)
+                        _copy_tree(master, private)
                     finally:
                         os.close(private)
                 except BaseException:
@@ -451,16 +451,19 @@ class PackageCache:
         finally:
             os.close(unit)
 
-    def _merge(self, unit, jobs, token, max_bytes):
-        shared = self._open_child(unit, "shared", create=True)
+    def _open_master(self, unit):
+        store = self._open_child(unit, COMPILER_STORE, create=True)
         try:
-            master = self._open_child(shared, COMPILER_DIR, create=True)
+            return self._open_child(store, COMPILER_DIR, create=True)
         finally:
-            os.close(shared)
+            os.close(store)
+
+    def _merge(self, unit, jobs, token, max_bytes):
+        master = self._open_master(unit)
         try:
             private = _open_dir(token, jobs)
             try:
-                _merge_tree(private, master)
+                _merge_tree(private, master, max_bytes, token)
             finally:
                 os.close(private)
             _trim_tree(master, max_bytes)
@@ -579,6 +582,7 @@ class PackageCache:
     def _prepare(self, unit):
         for name in ("registry", "git"):
             os.close(self._open_child(unit, name, create=True))
+        os.close(self._open_master(unit))
         shared = self._open_child(unit, "shared", create=True)
         try:
             for name in _SHARED_DIRS:
@@ -650,15 +654,74 @@ class PackageCache:
             _remove_at(folder, image)
 
 
-def _link_tree(source, target):
-    """Hard-link the plain files of ``source`` into ``target``, directories made anew.
+def _names(directory):
+    """Names in an open directory, read through a descriptor opened for the purpose.
+
+    A long-lived descriptor can hold a read position that hides entries made
+    after it was last listed, so a walk that follows a merge would undercount.
+    """
+
+    fresh = _open_dir(".", directory)
+    try:
+        return os.listdir(fresh)
+    finally:
+        os.close(fresh)
+
+
+_INCOMING = ".incoming-"
+_FICLONE = 0x40049409
+_COPY_CHUNK = 1 << 20
+
+
+def _copy_file(source, target):
+    """Write an independent copy of the open file ``source`` into the open file ``target``.
+
+    A copy-on-write clone where the file system has one, a byte copy
+    otherwise. Neither shares a writable inode with the source.
+    """
+
+    try:
+        import fcntl
+
+        fcntl.ioctl(target, _FICLONE, source)
+        return
+    except (ImportError, OSError):
+        pass
+    while True:
+        chunk = os.read(source, _COPY_CHUNK)
+        if not chunk:
+            return
+        view = memoryview(chunk)
+        while view:
+            view = view[os.write(target, view) :]
+
+
+def _open_plain_file(name, directory):
+    """Open a plain file for reading without following a link. None if it is not one."""
+
+    try:
+        descriptor = os.open(
+            name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory
+        )
+    except (FileNotFoundError, OSError):
+        return None
+    if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+        os.close(descriptor)
+        return None
+    return descriptor
+
+
+def _copy_tree(source, target):
+    """Copy the plain files of ``source`` into ``target``, directories made anew.
 
     Entries that are not plain files or directories are skipped. A name that
     vanishes while the tree is walked, because a merge or a trim is running, is
-    skipped too.
+    skipped too, and so is a file a merge has not finished writing.
     """
 
-    for name in os.listdir(source):
+    for name in _names(source):
+        if name.startswith(_INCOMING):
+            continue
         try:
             info = os.lstat(name, dir_fd=source)
             if stat.S_ISDIR(info.st_mode):
@@ -667,21 +730,51 @@ def _link_tree(source, target):
                 try:
                     child_target = _open_dir(name, target)
                     try:
-                        _link_tree(child_source, child_target)
+                        _copy_tree(child_source, child_target)
                     finally:
                         os.close(child_target)
                 finally:
                     os.close(child_source)
             elif stat.S_ISREG(info.st_mode):
-                os.link(name, name, src_dir_fd=source, dst_dir_fd=target, follow_symlinks=False)
+                _copy_entry(name, source, target, 0o600)
         except FileNotFoundError:
             continue
 
 
-def _merge_tree(private, master):
-    """Link entries of a finished job's tree into the unit's tree where they are missing."""
+def _copy_entry(name, source_dir, target_dir, mode):
+    source = _open_plain_file(name, source_dir)
+    if source is None:
+        return
+    try:
+        target = os.open(
+            name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+            mode,
+            dir_fd=target_dir,
+        )
+        try:
+            _copy_file(source, target)
+        except BaseException:
+            os.close(target)
+            with contextlib.suppress(OSError):
+                os.unlink(name, dir_fd=target_dir)
+            raise
+        os.close(target)
+    finally:
+        os.close(source)
 
-    for name in os.listdir(private):
+
+def _merge_tree(private, master, max_bytes, token):
+    """Copy entries of a finished job's tree into the unit's tree where they are missing.
+
+    An entry is written under a temporary name and linked into place, so a
+    reader sees the whole file or none and an entry already published is
+    never replaced. A file larger than ``max_bytes`` is not kept.
+    """
+
+    for name in _names(private):
+        if name.startswith(_INCOMING):
+            continue
         info = os.lstat(name, dir_fd=private)
         if stat.S_ISDIR(info.st_mode):
             with contextlib.suppress(FileExistsError):
@@ -693,19 +786,50 @@ def _merge_tree(private, master):
             try:
                 child_private = _open_dir(name, private)
                 try:
-                    _merge_tree(child_private, child_master)
+                    _merge_tree(child_private, child_master, max_bytes, token)
                 finally:
                     os.close(child_private)
             finally:
                 os.close(child_master)
-        elif stat.S_ISREG(info.st_mode):
+        elif stat.S_ISREG(info.st_mode) and info.st_size <= max_bytes:
             try:
-                os.link(name, name, src_dir_fd=private, dst_dir_fd=master, follow_symlinks=False)
-            except FileExistsError:
+                os.lstat(name, dir_fd=master)
                 continue
-            # Read-only, so a later job that holds a link cannot change the bytes in place.
+            except FileNotFoundError:
+                pass
+            temporary = f"{_INCOMING}{token}"
             with contextlib.suppress(OSError):
-                os.chmod(name, 0o444, dir_fd=master)
+                os.unlink(temporary, dir_fd=master)
+            try:
+                _copy_entry_as(name, private, temporary, master)
+                # Read-only, as a second guard; the files a job holds are copies.
+                os.chmod(temporary, 0o444, dir_fd=master)
+                with contextlib.suppress(FileExistsError):
+                    os.link(temporary, name, src_dir_fd=master, dst_dir_fd=master)
+            except OSError:
+                pass
+            finally:
+                with contextlib.suppress(OSError):
+                    os.unlink(temporary, dir_fd=master)
+
+
+def _copy_entry_as(name, source_dir, target_name, target_dir):
+    source = _open_plain_file(name, source_dir)
+    if source is None:
+        raise FileNotFoundError(name)
+    try:
+        target = os.open(
+            target_name,
+            os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o600,
+            dir_fd=target_dir,
+        )
+        try:
+            _copy_file(source, target)
+        finally:
+            os.close(target)
+    finally:
+        os.close(source)
 
 
 def _trim_tree(master, max_bytes):
@@ -735,7 +859,7 @@ def _trim_tree(master, max_bytes):
 
 
 def _collect(descriptor, prefix, entries, seen):
-    for name in os.listdir(descriptor):
+    for name in _names(descriptor):
         try:
             info = os.lstat(name, dir_fd=descriptor)
         except FileNotFoundError:

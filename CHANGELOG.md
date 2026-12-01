@@ -15,8 +15,8 @@ This file does not reconstruct earlier milestones.
   `worker --compiler-cache-binary` or the worker's `PATH`, is mounted read-only
   with a small wrapper, and jobs run as before when there is none. `sccache`
   supports one server per directory, so each job gets a private directory of
-  hard links to the unit's entries; when the job succeeds or fails, the entries
-  it added are linked into the unit, which is trimmed to 3 GiB, oldest first.
+  independent copies of the unit's entries; when the job succeeds or fails, the entries
+  it added are copied into the unit, which is trimmed to 3 GiB, oldest first.
   A cancelled or timed-out job adds nothing. `RUSTC_WRAPPER`,
   `CARGO_INCREMENTAL=0`, `SCCACHE_DIR` and `SCCACHE_CACHE_SIZE` are defaults a
   workflow can replace, in the shell and in step conditions alike; a workflow
