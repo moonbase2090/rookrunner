@@ -162,6 +162,8 @@ from .checks import MAX_CHECK_TEXT_BYTES, check_mapping, check_summary
 from .job_token import JobTokenConfig, public_token_revocation
 from .oidc_endpoint import OidcRun, OidcSettings
 from .oidc_keys import OidcError, load_key_set
+from .compiler_cache import CACHE_BYTES as COMPILER_CACHE_BYTES
+from .compiler_cache import locate as locate_compiler_cache
 from .package_cache import (
     PackageCache,
     image_key,
@@ -619,6 +621,8 @@ class Worker:
         package_cache=True,
         package_cache_max_age=None,
         package_cache_max_bytes=None,
+        compiler_cache=True,
+        compiler_cache_binary=None,
     ):
         if type(cap) is not int or cap < 1:
             raise ValueError("worker cap must be a positive integer")
@@ -698,6 +702,16 @@ class Worker:
         if package_cache_max_bytes is not None:
             cache_limits["max_bytes"] = package_cache_max_bytes
         self.package_cache = PackageCache(self.state, **cache_limits) if package_cache else None
+        if type(compiler_cache) is not bool:
+            raise ValueError("compiler cache must be a boolean")
+        # The compiler cache is a directory of the package cache unit, so a
+        # worker without the package cache has none. Without a usable sccache
+        # the jobs simply run without one.
+        self.compiler_cache = (
+            locate_compiler_cache(self.state, compiler_cache_binary)
+            if package_cache and compiler_cache
+            else None
+        )
         self.cache_repository = (
             None
             if not package_cache
@@ -1608,6 +1622,8 @@ class Worker:
         # budget mid-run. The final check closes the race where the last
         # bytes land after the last poll.
         cache_mount = self._acquire_package_cache(event, event_name, record, pinned["image_digest"])
+        compiler_dir = self._begin_compiler_job(cache_mount)
+        merge_compiler = False
         watch = _BudgetWatch(self, owner).start()
         try:
             outcome = run_job(
@@ -1649,9 +1665,15 @@ class Worker:
                     )
                 ),
                 package_cache=cache_mount,
+                compiler_cache=None if compiler_dir is None else self.compiler_cache,
+                compiler_dir=compiler_dir,
             )
+            # Entries from a run that was cancelled or timed out may be half
+            # written, so only a run that ended by itself adds to the unit.
+            merge_compiler = outcome.get("status") in ("succeeded", "failed") and not watch.exceeded
         finally:
             watch.join()
+            self._finish_compiler_job(cache_mount, compiler_dir, merge_compiler)
             if cache_mount is not None:
                 self.package_cache.release(cache_mount)
                 with contextlib.suppress(OSError):
@@ -2367,6 +2389,22 @@ class Worker:
             return self.package_cache.acquire(namespace, image, repository_id(event))
         except OSError:
             return None
+
+    def _begin_compiler_job(self, mount):
+        """Return the job's private compiler cache directory, or None for no compiler cache."""
+
+        if mount is None or self.compiler_cache is None:
+            return None
+        try:
+            return self.package_cache.begin_compiler_job(mount)
+        except OSError:
+            return None
+
+    def _finish_compiler_job(self, mount, job_dir, merge):
+        if job_dir is None:
+            return
+        with contextlib.suppress(OSError):
+            self.package_cache.finish_compiler_job(mount, job_dir, merge, COMPILER_CACHE_BYTES)
 
     def _prune_package_cache(self):
         """Remove package cache namespaces nobody used for the maximum age."""
@@ -3650,6 +3688,8 @@ def serve(
     package_cache=True,
     package_cache_max_age=None,
     package_cache_max_bytes=None,
+    compiler_cache=True,
+    compiler_cache_binary=None,
 ):
     pin_docker_context(resolve_docker_context(docker_context))
     worker = Worker(
@@ -3676,6 +3716,8 @@ def serve(
         package_cache=package_cache,
         package_cache_max_age=package_cache_max_age,
         package_cache_max_bytes=package_cache_max_bytes,
+        compiler_cache=compiler_cache,
+        compiler_cache_binary=compiler_cache_binary,
     )
     if worker.host_control_warning:
         print(  # noqa: T201  host-control warning on stderr
