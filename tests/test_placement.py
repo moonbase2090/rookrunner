@@ -1063,12 +1063,21 @@ class PlacementTests(unittest.TestCase):
             if method == "run.submit":
                 calls["submit"] += 1
                 if fail_submit["on"]:
+                    if fail_submit.get("lose_response"):
+                        base(method, params)
                     raise PollError("WORKER_ERROR", "worker ssh call failed")
             return base(method, params)
 
         return self._place(name, worker, ssh="worker-host", caller=caller), calls
 
-    def test_a_failed_host_call_does_not_end_the_pass_or_leave_a_claim(self):
+    def _pinned(self):
+        return [
+            item
+            for item in self._saved()["submissions"]
+            if "waiting" in item and item["waiting"].get("pin") == "alpha"
+        ]
+
+    def test_a_failed_host_call_does_not_end_the_pass(self):
         alpha = self._worker("alpha")
         beta = self._worker("beta")
         fail = {"on": True}
@@ -1079,37 +1088,53 @@ class PlacementTests(unittest.TestCase):
         self.assertEqual(self._runs(alpha), 0)
         self.assertEqual(self._runs(beta), 1)
         self.assertEqual([item["host"] for item in result["submitted"]], ["beta"])
-        saved = self._saved()
-        self.assertTrue(saved["submissions"])
-        for entry in saved["submissions"]:
-            self.assertIn("run_id", entry)
-        self.assertNotIn("refs/heads/main", saved["tips"])
+        for entry in self._saved()["submissions"]:
+            self.assertTrue("run_id" in entry or entry["waiting"]["pin"] == "alpha")
+        self.assertEqual(len(self._pinned()), 1)
 
         fail["on"] = False
-        healed = self._place("alpha", alpha, ssh="worker-host", caller=remote["caller"])
-        again = self._poll([healed, self._place("beta", beta)], jobs=[JOB, LINT])
+        again = self._poll([remote, self._place("beta", beta)], jobs=[JOB, LINT])
         self.assertEqual(self._runs(alpha), 1)
-        self.assertEqual(self._saved()["tips"]["refs/heads/main"], self._tip())
-        self.assertTrue(again["submitted"])
+        self.assertEqual(self._runs(beta), 1)
+        self.assertEqual(again["submitted"][0]["host"], "alpha")
+        self.assertEqual(self._pinned(), [])
 
-    def test_a_job_that_waited_returns_to_its_wait_when_the_host_call_fails(self):
+    def test_a_submit_whose_answer_was_lost_is_never_sent_to_another_worker(self):
+        alpha = self._worker("alpha")
+        beta = self._worker("beta")
+        fail = {"on": True, "lose_response": True}
+        remote, _calls = self._remote_place("alpha", alpha, fail)
+        self._poll([remote, self._place("beta", beta)], jobs=[JOB, LINT])
+        self.assertEqual(self._runs(alpha), 1)
+        self.assertEqual(self._runs(beta), 1)
+        key = self._pinned()[0]["key"]
+
+        fail["on"] = False
+        again = self._poll([remote, self._place("beta", beta)], jobs=[JOB, LINT])
+        self.assertEqual(self._runs(alpha), 1)
+        self.assertEqual(self._runs(beta), 1)
+        self.assertEqual(again["submitted"][0]["host"], "alpha")
+        entry = next(item for item in self._saved()["submissions"] if item["key"] == key)
+        self.assertEqual(entry["host"], "alpha")
+        self.assertIn("run_id", entry)
+
+    def test_a_job_that_waited_stays_pinned_to_the_host_that_failed(self):
         alpha = self._worker("alpha")
         filled = self._fill(alpha)
         fail = {"on": True}
         remote, calls = self._remote_place("alpha", alpha, fail)
         first = self._poll([remote])
         self.assertEqual(first["submitted"], [])
-        self.assertEqual(len(first["waiting"]), 1)
+        since = first["waiting"][0]["since"]
         self._succeed(alpha, filled)
         second = self._poll([remote])
         self.assertEqual(calls["submit"], 1)
         self.assertIn({"reason": "unreachable", "host": "alpha"}, second["skipped"])
-        self.assertEqual(self._runs(alpha), 1)
-        waiting = [item for item in self._saved()["submissions"] if "waiting" in item]
+        waiting = self._pinned()
         self.assertEqual(len(waiting), 1)
         self.assertNotIn("host", waiting[0])
         self.assertNotIn("run_id", waiting[0])
-        self.assertEqual(waiting[0]["state"], "discovered")
+        self.assertEqual(waiting[0]["waiting"]["since"], since)
         fail["on"] = False
         third = self._poll([remote])
         self.assertEqual(self._runs(alpha), 2)

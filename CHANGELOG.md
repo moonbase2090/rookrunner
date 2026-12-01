@@ -8,11 +8,14 @@ This file does not reconstruct earlier milestones.
 ## [Unreleased]
 
 - A call to a remote worker host that fails while a job is being placed no
-  longer ends the poll pass. The host is skipped for the rest of the pass, the
-  job's claim is released at once (a job that waited for capacity goes back to
-  its wait, a new one is placed by the next pass), and the other jobs go on.
-  Before, one stalled or reset ssh call aborted the pass and left a claim with
-  no run id until the stale-claim release.
+  longer ends the poll pass. The host is skipped for the rest of the pass and
+  the other jobs go on. A failed checkout never reached the worker, so the
+  claim is released: a job that waited goes back to its wait, a new one is
+  placed by the next pass. A failed submit may still have created the run, so
+  the job becomes a capacity wait pinned to that host; the next pass submits
+  the same key there and gets that run back, and never sends it to another
+  worker. Before, one reset ssh call aborted the pass and left a claim with no
+  run id until the stale-claim release.
 - A push or pull request event that the workflow's `on` does not match is now
   dropped by the poller before it is placed or queued, with a `not_triggered`
   journal row, as the worker would have answered after placement. Before, such
