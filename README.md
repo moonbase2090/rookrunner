@@ -99,17 +99,46 @@ cache lock files (under the image's `CARGO_HOME`), the pip, uv, npm, pnpm and
 yarn caches, the Go module cache, and install directories for `cargo install`,
 `pipx` and `uv tool`, which are on `PATH` from the first step. The package
 managers find them through default variables a workflow can replace in its own
-`env`. Build output (`target/`, `node_modules/`, the Go build cache) is not
-cached. apt is not cached.
+`env`. `node_modules/` and the Go build cache are not cached, and neither is
+`target/`; compiler output has its own cache below. apt is not cached.
 
 The worker decides from the stored event, not from the job: a push to the
 default branch uses one cache, and other branches and same-repository pull
 requests use another. A fork, an untrusted override, a different repository or
 any other event gets no cache and writes nothing to one. So does a run on a ref the operator lists for file-backed secrets, and any run when the worker cannot verify its repository: the name comes from `--github-repository` or the clone's `origin` remote, and the event must carry the repository id (and, for a push, the default branch). A schedule or dispatch event gets a cache only when it carries that id. The cache remembers the repository id it was filled for and empties itself when a different repository uses the state directory. Every step walks the cache tree through directory descriptors opened without following links, so a link planted in it is unlinked, never followed. Each cache is also
 kept per runner image. It counts toward the disk budget, is emptied while idle
-once it passes `--package-cache-max-bytes` (default 4 GiB), is removed after
+once it passes `--package-cache-max-bytes` (default 6 GiB), is removed after
 `--package-cache-max-age-days` (default 14) without use, and is freed before a
 run is refused for storage.
+
+### Compiler cache
+
+When the worker has an `sccache` binary, a trusted job also gets a compiler
+output cache: a directory of its package cache unit, so it follows every rule
+above (namespace, runner image, repository binding, size limit, age limit,
+the disk budget and freeing before a storage refusal). A fork, an untrusted
+override or any run with no package cache gets none and writes none. The
+binary is read-only in the job and comes from `worker --compiler-cache-binary`
+or the worker's `PATH`; without one the jobs run as before.
+
+`sccache` supports one server per directory and every job runs its own, so a
+job never uses the unit's directory itself. It gets a private directory of
+independent copies of the unit's entries, so nothing it does to them, even to a
+file's mode, reaches the unit, which is never mounted. When the job ends by itself (it
+succeeded or failed; a cancelled or timed-out job adds nothing), the entries it
+added are copied into the unit and the unit's directory is trimmed to 3 GiB,
+oldest first. Jobs at once therefore never share a writable directory.
+
+The job gets `RUSTC_WRAPPER`, `CARGO_INCREMENTAL=0`, `SCCACHE_DIR` and
+`SCCACHE_CACHE_SIZE` as defaults a workflow can replace, in the shell and in
+step conditions alike. A workflow that sets its own `RUSTC_WRAPPER` (or
+`CARGO_BUILD_RUSTC_WRAPPER`) or asks for incremental compilation
+(`CARGO_INCREMENTAL` or `CARGO_BUILD_INCREMENTAL` other than 0, a
+`CARGO_PROFILE_*_INCREMENTAL` of `true` or `1`, or `incremental` in
+`RUSTFLAGS`) keeps its own settings and gets none of the four. The wrapper
+runs the compiler directly when `sccache` cannot start in the image, so the
+cache never fails a build. `worker --no-compiler-cache` turns it off. It is on
+by default.
 
 ## Stuck submissions
 

@@ -7,6 +7,24 @@ This file does not reconstruct earlier milestones.
 
 ## [Unreleased]
 
+- A worker with an `sccache` binary gives trusted jobs a compiler output cache.
+  It is a directory of the package cache unit, so it has the same trust
+  namespaces, runner image key, repository binding, size and age limits, disk
+  budget accounting and freeing before a storage refusal; a fork, an untrusted
+  override or a run with no package cache gets none. The binary comes from
+  `worker --compiler-cache-binary` or the worker's `PATH`, is mounted read-only
+  with a small wrapper, and jobs run as before when there is none. `sccache`
+  supports one server per directory, so each job gets a private directory of
+  independent copies of the unit's entries; when the job succeeds or fails, the entries
+  it added are copied into the unit, which is trimmed to 3 GiB, oldest first.
+  A cancelled or timed-out job adds nothing. `RUSTC_WRAPPER`,
+  `CARGO_INCREMENTAL=0`, `SCCACHE_DIR` and `SCCACHE_CACHE_SIZE` are defaults a
+  workflow can replace, in the shell and in step conditions alike; a workflow
+  that sets its own `RUSTC_WRAPPER` or `CARGO_BUILD_RUSTC_WRAPPER`, or asks for
+  incremental compilation, gets none of them. The wrapper runs the compiler
+  directly when `sccache` cannot start in the image. `worker
+  --no-compiler-cache` turns it off. The default `--package-cache-max-bytes`
+  is 6 GiB (was 4 GiB), to leave room for compiler output.
 - A claim released for never getting a run (a worker call that failed after a
   job left the capacity queue) now also makes its pull request or branch tip
   look new, so the next pass places the missing job. Before, a head already
