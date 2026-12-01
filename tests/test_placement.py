@@ -945,7 +945,7 @@ class PlacementTests(unittest.TestCase):
         self.assertNotIn("run_id", again["submissions"][0])
         self.assertIn({"reason": "unreachable", "host": "alpha"}, result["skipped"])
 
-    def _stale_claim_setup(self, claimed_at):
+    def _stale_claim_setup(self, claimed_at, keep_tips=False):
         alpha = self._worker("alpha")
         beta = self._worker("beta")
         failing = {"on": False}
@@ -963,7 +963,10 @@ class PlacementTests(unittest.TestCase):
         saved["submissions"][0]["pending"] = False
         if claimed_at is not None:
             saved["submissions"][0]["claimed_at"] = claimed_at
-        saved["tips"] = {}
+        if keep_tips:
+            self.assertIn(saved["submissions"][0]["tested_commit"], saved["tips"].values())
+        else:
+            saved["tips"] = {}
         (self.poll_state / "poll.json").write_text(json.dumps(saved) + "\n")
         failing["on"] = True
         self.server.etags["branches"] = "branches-again"
@@ -981,6 +984,14 @@ class PlacementTests(unittest.TestCase):
         self.assertEqual([item["host"] for item in again["submissions"]], ["beta"])
         self.assertIn("run_id", again["submissions"][0])
         self.assertEqual(result["submitted"][0]["host"], "beta")
+
+    def test_a_released_claim_on_a_tip_already_seen_is_placed_again(self):
+        alpha, beta, caller = self._stale_claim_setup("2020-01-01T00:00:00+00:00", keep_tips=True)
+        result = self._poll([self._place("alpha", alpha, caller=caller), self._place("beta", beta)])
+        self.assertEqual(self._runs(beta), 1)
+        self.assertEqual(result["submitted"][0]["host"], "beta")
+        again = self._saved()
+        self.assertEqual([item["host"] for item in again["submissions"]], ["beta"])
 
     def test_a_young_claim_is_left_alone_and_a_new_one_is_stamped(self):
         alpha, beta, caller = self._stale_claim_setup(None)

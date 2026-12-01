@@ -417,6 +417,42 @@ class StaleClaimTests(unittest.TestCase):
             saved = json.loads((Path(directory) / "poll.json").read_text())
             self.assertEqual([item["key"][5] for item in saved["submissions"]], kept)
 
+    def test_a_released_claim_makes_its_pull_request_and_tip_look_new(self):
+        now = datetime(2026, 11, 28, 12, 0, tzinfo=UTC)
+        old = (now - timedelta(seconds=poll_module.CLAIM_STALE_SECONDS)).isoformat()
+        merge, other = "1" * 40, "2" * 40
+        entries = [
+            self._claim("a", claimed_at=old, tested_commit=merge),
+            self._claim("b", claimed_at=old, tested_commit=None),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            passed = self._pass(directory, entries, now)
+            passed.state["pulls"] = {
+                "7": {"head": "h", "base": "b", "merge": merge},
+                "8": {"head": "h", "base": "b", "merge": other},
+            }
+            passed.state["tips"] = {"refs/heads/x": merge, "refs/heads/y": other}
+            with contextlib.redirect_stderr(io.StringIO()):
+                passed._release_stale_claims()
+            self.assertEqual(list(passed.state["pulls"]), ["8"])
+            self.assertEqual(passed.state["tips"], {"refs/heads/y": other})
+            saved = json.loads((Path(directory) / "poll.json").read_text())
+            self.assertEqual(list(saved["pulls"]), ["8"])
+
+    def test_a_young_claim_keeps_its_pull_request_and_tip(self):
+        now = datetime(2026, 11, 28, 12, 0, tzinfo=UTC)
+        young = (now - timedelta(seconds=poll_module.CLAIM_STALE_SECONDS - 1)).isoformat()
+        merge = "1" * 40
+        with tempfile.TemporaryDirectory() as directory:
+            passed = self._pass(
+                directory, [self._claim("a", claimed_at=young, tested_commit=merge)], now
+            )
+            passed.state["pulls"] = {"7": {"merge": merge}}
+            passed.state["tips"] = {"refs/heads/x": merge}
+            passed._release_stale_claims()
+            self.assertEqual(list(passed.state["pulls"]), ["7"])
+            self.assertEqual(passed.state["tips"], {"refs/heads/x": merge})
+
     def test_a_claim_without_a_stamp_is_stamped_not_released(self):
         now = datetime(2026, 11, 28, 12, 0, tzinfo=UTC)
         for stamp in (None, "not a time", "2026-11-28T11:00:00"):
