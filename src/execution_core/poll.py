@@ -3807,6 +3807,7 @@ class Pass:
             self.state["submissions"] = [
                 item for item in self.state["submissions"] if item is not entry
             ]
+            self._forget_seen(entry.get("tested_commit"))
             changed = True
             row = {
                 "reason": "claim_released",
@@ -3822,6 +3823,32 @@ class Pass:
             )
         if changed:
             self._checkpoint()
+
+    def _forget_seen(self, tested):
+        """Forget the pull request or branch tip that ran ``tested``.
+
+        A job that waited for capacity loses its waiting record when it is
+        claimed. A claim released without a run leaves nothing to submit, and
+        a pull request or tip already marked seen is not looked at again, so
+        the job would never run. Forgetting the mark makes the next pass walk
+        that commit again: keys that have a submission or a result are
+        skipped, and the missing job is placed.
+        """
+
+        if not isinstance(tested, str):
+            return
+        pulls = self.state.get("pulls")
+        if isinstance(pulls, dict):
+            for number in [
+                key
+                for key, seen in pulls.items()
+                if isinstance(seen, dict) and seen.get("merge") == tested
+            ]:
+                del pulls[number]
+        tips = self.state.get("tips")
+        if isinstance(tips, dict):
+            for ref in [ref for ref, sha in tips.items() if sha == tested]:
+                del tips[ref]
 
     def _drop_unstarted(self, entry):
         self.state["submissions"] = [
