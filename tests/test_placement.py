@@ -582,6 +582,54 @@ class PlacementTests(unittest.TestCase):
         self.assertEqual(result["submitted"][0]["host"], "mac")
         self.assertEqual(self._runs(worker), 1)
 
+    def _restrict_pushes_to(self, branch):
+        """Commit a workflow whose push trigger lists only ``branch``, and advance main."""
+
+        path = self.seed / ".github/workflows/check.yml"
+        path.write_text(WORKFLOW.replace("  push:\n", f"  push:\n    branches: [{branch}]\n"))
+        _git(self.seed, "add", ".")
+        _git(
+            self.seed,
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-m",
+            "restrict pushes",
+        )
+        _git(self.seed, "push", "origin", "main")
+        tip = self._tip()
+        self.server.etags["branches"] = "branches-" + tip[:12]
+        self.server.branches = [{"name": "main", "commit": {"sha": tip}}]
+        return tip
+
+    def test_a_push_the_workflow_does_not_list_never_waits_for_capacity(self):
+        alpha = self._worker("alpha")
+        self._fill(alpha)
+        self._restrict_pushes_to("release")
+        result = self._poll([self._place("alpha", alpha)], jobs=[JOB, LINT])
+        self.assertEqual(result["waiting"], [])
+        self.assertEqual(
+            result["submitted"],
+            [
+                {"event": "push", "ref": "refs/heads/main", "triggered": False},
+                {"event": "push", "ref": "refs/heads/main", "triggered": False},
+            ],
+        )
+        self.assertFalse([item for item in self._saved()["submissions"] if "waiting" in item])
+        reasons = [item.get("reason") for item in result["skipped"]]
+        self.assertEqual(reasons.count("not_triggered"), 2)
+        self.assertEqual(self._saved()["tips"]["refs/heads/main"], self._tip())
+
+    def test_a_push_the_workflow_lists_still_waits_for_capacity(self):
+        alpha = self._worker("alpha")
+        self._fill(alpha)
+        self._restrict_pushes_to("main")
+        result = self._poll([self._place("alpha", alpha)], jobs=[JOB, LINT])
+        self.assertEqual(result["submitted"], [])
+        self.assertEqual([item["job_id"] for item in result["waiting"]], ["check", "lint"])
+
     def test_capacity_pressure_waits_once_and_admits_the_oldest_job_first(self):
         alpha = self._worker("alpha")
         filled = self._fill(alpha)
