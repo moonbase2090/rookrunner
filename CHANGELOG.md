@@ -7,6 +7,10 @@ This file does not reconstruct earlier milestones.
 
 ## [Unreleased]
 
+- A claim released for never getting a run (a worker call that failed after a
+  job left the capacity queue) now also makes its pull request or branch tip
+  look new, so the next pass places the missing job. Before, a head already
+  marked seen kept the job missing and no check was ever reported for it.
 - Workers on the same Docker daemon now admit workflow runs against a shared
   CPU budget. Each job reserves two CPUs plus one for each concurrent service.
   Other repositories can use idle capacity up to their worker and placement
