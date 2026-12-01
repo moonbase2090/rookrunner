@@ -7,6 +7,12 @@ This file does not reconstruct earlier milestones.
 
 ## [Unreleased]
 
+- A push or pull request event that the workflow's `on` does not match is now
+  dropped by the poller before it is placed or queued, with a `not_triggered`
+  journal row, as the worker would have answered after placement. Before, such
+  a job, for instance a push to a branch when the workflow lists only main,
+  waited behind real jobs for capacity and cost a checkout on a remote host.
+  A workflow the poller cannot read still goes to the worker.
 - A worker with an `sccache` binary gives trusted jobs a compiler output cache.
   It is a directory of the package cache unit, so it has the same trust
   namespaces, runner image key, repository binding, size and age limits, disk
