@@ -1053,6 +1053,68 @@ class PlacementTests(unittest.TestCase):
         self.assertNotIn("run_id", kept)
         self.assertIsInstance(kept["claimed_at"], str)
 
+    def _remote_place(self, name, worker, fail_submit):
+        os.environ["SSH_REMOTE_PATH"] = "/remote/worker"
+        os.environ["SSH_LOCAL_PATH"] = str(worker.repository)
+        base = self._caller(worker, repository="/remote/worker")
+        calls = {"submit": 0}
+
+        def caller(method, params):
+            if method == "run.submit":
+                calls["submit"] += 1
+                if fail_submit["on"]:
+                    raise PollError("WORKER_ERROR", "worker ssh call failed")
+            return base(method, params)
+
+        return self._place(name, worker, ssh="worker-host", caller=caller), calls
+
+    def test_a_failed_host_call_does_not_end_the_pass_or_leave_a_claim(self):
+        alpha = self._worker("alpha")
+        beta = self._worker("beta")
+        fail = {"on": True}
+        remote, calls = self._remote_place("alpha", alpha, fail)
+        result = self._poll([remote, self._place("beta", beta)], jobs=[JOB, LINT])
+        self.assertEqual(calls["submit"], 1)
+        self.assertIn({"reason": "unreachable", "host": "alpha"}, result["skipped"])
+        self.assertEqual(self._runs(alpha), 0)
+        self.assertEqual(self._runs(beta), 1)
+        self.assertEqual([item["host"] for item in result["submitted"]], ["beta"])
+        saved = self._saved()
+        self.assertTrue(saved["submissions"])
+        for entry in saved["submissions"]:
+            self.assertIn("run_id", entry)
+        self.assertNotIn("refs/heads/main", saved["tips"])
+
+        fail["on"] = False
+        healed = self._place("alpha", alpha, ssh="worker-host", caller=remote["caller"])
+        again = self._poll([healed, self._place("beta", beta)], jobs=[JOB, LINT])
+        self.assertEqual(self._runs(alpha), 1)
+        self.assertEqual(self._saved()["tips"]["refs/heads/main"], self._tip())
+        self.assertTrue(again["submitted"])
+
+    def test_a_job_that_waited_returns_to_its_wait_when_the_host_call_fails(self):
+        alpha = self._worker("alpha")
+        filled = self._fill(alpha)
+        fail = {"on": True}
+        remote, calls = self._remote_place("alpha", alpha, fail)
+        first = self._poll([remote])
+        self.assertEqual(first["submitted"], [])
+        self.assertEqual(len(first["waiting"]), 1)
+        self._succeed(alpha, filled)
+        second = self._poll([remote])
+        self.assertEqual(calls["submit"], 1)
+        self.assertIn({"reason": "unreachable", "host": "alpha"}, second["skipped"])
+        self.assertEqual(self._runs(alpha), 1)
+        waiting = [item for item in self._saved()["submissions"] if "waiting" in item]
+        self.assertEqual(len(waiting), 1)
+        self.assertNotIn("host", waiting[0])
+        self.assertNotIn("run_id", waiting[0])
+        self.assertEqual(waiting[0]["state"], "discovered")
+        fail["on"] = False
+        third = self._poll([remote])
+        self.assertEqual(self._runs(alpha), 2)
+        self.assertEqual(third["submitted"][0]["host"], "alpha")
+
     def test_a_repository_mismatch_uses_the_next_place(self):
         alpha = self._worker("alpha", origin="https://github.com/other/name.git")
         beta = self._worker("beta")
