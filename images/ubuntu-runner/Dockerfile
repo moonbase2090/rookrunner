@@ -5,6 +5,10 @@ RUN apt-get update \
         bash \
         ca-certificates \
         docker.io \
+        fonts-liberation \
         git \
+        libasound2t64 \
+        libnspr4 \
+        libnss3 \
         sudo \
     && rm -rf /var/lib/apt/lists/*

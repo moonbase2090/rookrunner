@@ -205,7 +205,17 @@ class RunnerImageFlagTests(unittest.TestCase):
             "FROM ubuntu@sha256:534baea6a22c03a63003dbc8dbe78fe34bc0d7e595d9a9dc9834884ff530eb55",
             dockerfile,
         )
-        for package in ("bash", "ca-certificates", "docker.io", "git", "sudo"):
+        for package in (
+            "bash",
+            "ca-certificates",
+            "docker.io",
+            "fonts-liberation",
+            "git",
+            "libasound2t64",
+            "libnspr4",
+            "libnss3",
+            "sudo",
+        ):
             self.assertIn(package, dockerfile)
         self.assertNotIn("actions/runner", dockerfile)
         for scope in ("security-events", "actions"):
