@@ -7,6 +7,11 @@ This file does not reconstruct earlier milestones.
 
 ## [Unreleased]
 
+- `scripts/check-tmp-space.py` fails (exit 1) when the file system holding a
+  worker host's `/tmp` is at or above a limit of space or inodes (80 percent by
+  default) and lists the largest top-level entries. `deploy/` has example
+  service and timer units that run it every five minutes, so a nearly full
+  `/tmp` shows as a failed unit before job setup starts failing. It only reads.
 - When a workflow attempt fails setup with the generic text `workflow attempt
   could not be prepared`, the worker now writes a `workflow setup failed:` line
   to stderr with the exception type and, for an OS error, its errno, reason and
