@@ -7,6 +7,11 @@ This file does not reconstruct earlier milestones.
 
 ## [Unreleased]
 
+- When a workflow attempt fails setup with the generic text `workflow attempt
+  could not be prepared`, the worker now writes a `workflow setup failed:` line
+  to stderr with the exception type and, for an OS error, its errno, reason and
+  path. The run record keeps the same public text. Before, an operator had to
+  guess which call failed.
 - A call to a remote worker host that fails while a job is being placed no
   longer ends the poll pass. The host is skipped for the rest of the pass and
   the other jobs go on. A failed checkout never reached the worker, so the
