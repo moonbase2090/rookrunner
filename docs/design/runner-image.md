@@ -237,6 +237,32 @@ Project images add layers on top of this one (for example Node and Chrome, or a
 toolchain refresh with `RUSTUP_PERMIT_COPY_RENAME=1` so an update cannot fail
 with a cross-device link error); those are outside this list.
 
+Evidence. Read on 2026-12-10 from the image the workers run, image id
+`sha256:51f0139c22bfcd1ee7adf7badfe8acf9256b16e48766914157a617f429f5da10`
+(`docker image inspect`: no entrypoint, no user, command `/bin/bash`, 2.77 GB,
+labels `org.moonbase2090.role=lightwell` and
+`org.opencontainers.image.version=24.04`). `docker history --no-trunc` lists,
+oldest first, with the layer size:
+
+| size | layer command |
+|---|---|
+| 85.7 MB | base `ubuntu:24.04` root file system |
+| 131 MB | `apt-get install -y --no-install-recommends bash git ca-certificates curl python3` |
+| 29.3 MB | `COPY docker /usr/local/bin/docker` |
+| 0 B | `chmod 755 /usr/local/bin/docker` |
+| 0 B | `LABEL org.moonbase2090.role=lightwell` |
+| 1.03 GB | `apt-get install -y --no-install-recommends sudo python3-venv build-essential curl file pkg-config libssl-dev libayatana-appindicator3-dev librsvg2-dev libwebkit2gtk-4.1-dev libxdo-dev imagemagick xvfb xdotool` |
+| 165 MB | `COPY / /opt/amazonlinux-2023` |
+| 0 B | `ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo` and `PATH` |
+| 643 MB | `curl ... https://sh.rustup.rs`, `rustup-init -y --default-toolchain stable --profile minimal --no-modify-path`, `chmod -R a+rwX /usr/local/cargo /usr/local/rustup`, `cargo --version` |
+| 12.3 MB | `apt-get install -y --no-install-recommends fonts-liberation libasound2t64 libnspr4 libnss3` |
+
+Versions came from running the image: `docker --version` printed
+`Docker version 29.7.2, build a7dcaa6fdb`, `file /usr/local/bin/docker` printed
+a dynamically linked x86-64 executable, `rustc --version` printed
+`rustc 1.99.1 (58cf8f9c3 2026-10-13)`, `/etc/os-release` printed Ubuntu 24.04.5,
+and `/opt/amazonlinux-2023` holds a 158 MB root file system.
+
 Differences from the repository contract file:
 
 | | contract file | running image |
