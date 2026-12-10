@@ -206,6 +206,52 @@ The implementation does the following.
    change this image ([secrets](secrets.md)). MB2090 accepted the
    amended answers on 2026-10-05. macOS stays deferred.
 
+## The image the workers run today
+
+The contract file `images/ubuntu-runner/Dockerfile` is a minimal image that the
+image tests build. The workers do not run it. They run an operator-built image
+made in three steps, then given a project role by a further layer. This section
+records what that image contains. It describes behavior; it is not a decision.
+
+Layers from the bottom, read from the image history of a running worker image:
+
+1. `ubuntu:24.04`, with `bash git ca-certificates curl python3` from apt.
+2. A Docker CLI binary copied to `/usr/local/bin/docker` (version 29.7.2 when
+   read, dynamically linked), mode 755. The repository image installs
+   `docker.io` from apt instead.
+3. Build packages from apt: `sudo python3-venv build-essential curl file
+   pkg-config libssl-dev libayatana-appindicator3-dev librsvg2-dev
+   libwebkit2gtk-4.1-dev libxdo-dev imagemagick xvfb xdotool`.
+4. A copy of the `amazonlinux:2023` root file system at `/opt/amazonlinux-2023`
+   (about 160 MB), for jobs that build against that userland.
+5. Rust from rustup, default toolchain `stable`, profile `minimal`, installed
+   under `/usr/local/rustup` and `/usr/local/cargo` with `chmod -R a+rwX` so
+   any job uid can use and update it. `PATH`, `RUSTUP_HOME` and `CARGO_HOME`
+   are set in the image. The toolchain is not pinned: the version is whatever
+   `stable` was at build time (1.99.1 when read).
+6. The Chromium system libraries `fonts-liberation libasound2t64 libnspr4
+   libnss3`, from the repository image.
+
+The image has no entrypoint, runs as root by default, and carries a role label.
+Project images add layers on top of this one (for example Node and Chrome, or a
+toolchain refresh with `RUSTUP_PERMIT_COPY_RENAME=1` so an update cannot fail
+with a cross-device link error); those are outside this list.
+
+Differences from the repository contract file:
+
+| | contract file | running image |
+|---|---|---|
+| base | ubuntu pinned by digest | ubuntu 24.04 by tag |
+| Docker CLI | `docker.io` from apt | a copied binary |
+| compilers, Rust, build libraries, display tools | none | steps 3 to 5 |
+| Amazon Linux root file system | none | step 4 |
+
+Not reproducible from the repository alone: the Docker CLI binary (a build
+context file) and the Rust `stable` version. Making the contract file produce
+this image needs decisions on how to supply those two inputs and whether the
+tests that build the contract file may require them. That is proposed work and
+is not done here.
+
 ## Open owner decisions
 
 The implementation takes each recommendation below.
