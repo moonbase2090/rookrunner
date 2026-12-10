@@ -483,6 +483,22 @@ def _error_text(exc):
     return text[:512] or "workflow attempt could not be prepared"
 
 
+def _note_setup_failure(exc):
+    """Say on stderr what really failed when the run only gets a generic setup error.
+
+    The run record keeps the public text. The operator log names the exception
+    type and, for an OS error, its errno, reason and path.
+    """
+
+    detail = type(exc).__name__
+    if isinstance(exc, OSError):
+        detail += f" errno={exc.errno} reason={exc.strerror} path={exc.filename}"
+    # The line is only a diagnostic. A sink that is full or closed must not
+    # change the failure the run records.
+    with contextlib.suppress(OSError, ValueError):
+        print(f"workflow setup failed: {detail}", file=sys.stderr, flush=True)  # noqa: T201
+
+
 class _BudgetWatch:
     """Stop a running workflow attempt when the state exceeds its disk budget.
 
@@ -1511,6 +1527,7 @@ class Worker:
                     )
                     else "workflow attempt could not be prepared"
                 )
+                _note_setup_failure(exc)
                 self._finish_setup_failure(record["run_id"], message)
                 return
             self._finish_workflow(record["run_id"], outcome)

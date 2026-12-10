@@ -774,6 +774,49 @@ class DiskBudgetTests(unittest.TestCase):
             finally:
                 worker.close()
 
+    def test_setup_os_error_is_named_on_stderr_but_not_in_the_run_record(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = root / "repo"
+            state = root / "state"
+            self._git_workflow(repo)
+            worker = Worker(repo, state)
+            worker.execute_queue = lambda: worker.stop.wait()
+            worker.start()
+            try:
+                accepted = self._workflow(worker, "wf-run")
+                record = accepted["result"]
+                request = json.loads(
+                    worker.db.execute(
+                        "SELECT request FROM runs WHERE id=?", (record["run_id"],)
+                    ).fetchone()[0]
+                )
+                record.update(state="running", started_at=now(), attempt_id=str(uuid.uuid4()))
+                with worker.db:
+                    worker.save(record)
+                stderr = io.StringIO()
+                with (
+                    patch(
+                        "execution_core.worker.materialize_attempt",
+                        side_effect=PermissionError(13, "Permission denied", "/state/tmp/x"),
+                    ),
+                    contextlib.redirect_stderr(stderr),
+                ):
+                    worker._execute_workflow(record, request, ContainerLease())
+                finished = worker.get(record["run_id"])
+                self.assertEqual(finished["error"]["kind"], "SETUP_FAILED")
+                self.assertEqual(
+                    finished["error"]["message"], "workflow attempt could not be prepared"
+                )
+                line = stderr.getvalue()
+                self.assertIn("workflow setup failed: PermissionError", line)
+                self.assertIn("errno=13", line)
+                self.assertIn("reason=Permission denied", line)
+                self.assertIn("path=/state/tmp/x", line)
+                self.assertNotIn("/state/tmp/x", json.dumps(finished))
+            finally:
+                worker.close()
+
     def test_running_job_writing_past_its_budget_is_stopped_and_failed(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
