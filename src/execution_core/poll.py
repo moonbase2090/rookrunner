@@ -4521,8 +4521,38 @@ def _fit_state(payload):
         if len(blob) > _MAX_BODY:
             _drop_completed(completed, _anchored_commits(payload), tail)
             blob = (canonical(payload) + "\n").encode()
+        if len(blob) > _MAX_BODY:
+            # The tail has no bound of its own: every distinct context and ref
+            # keeps a few. Give up the oldest of those until the state fits.
+            blob = _drop_oldest_tail(payload, tail, _anchored_commits(payload))
     if len(blob) > _MAX_BODY:
         raise PollError("STATE_INVALID", "poll state is over the size limit")
+    return blob
+
+
+def _drop_oldest_tail(payload, tail, anchored):
+    """Drop tail records, oldest first, until the state fits; return its encoding.
+
+    A record whose commit is anchored stays. What is left over the limit when
+    no tail record can go is the caller's error to raise.
+    """
+
+    completed = payload["completed"]
+    blob = (canonical(payload) + "\n").encode()
+    order = sorted(
+        (completed[key]["seq"], key)
+        for key in tail
+        if key in completed
+        and completed[key].get("status_sha") not in anchored
+        and completed[key].get("tested_commit") not in anchored
+    )
+    while len(blob) > _MAX_BODY and order:
+        excess = len(blob) - _MAX_BODY
+        freed = 0
+        while order and freed < excess:
+            _seq, key = order.pop(0)
+            freed += len(canonical({key: completed.pop(key)})) + 1
+        blob = (canonical(payload) + "\n").encode()
     return blob
 
 

@@ -127,6 +127,48 @@ class StateSizeTest(unittest.TestCase):
         self.assertTrue(newest <= kept)
         self.assertFalse(older & kept)
 
+    def test_a_tail_too_big_for_the_limit_gives_up_its_oldest_records(self):
+        # Enough distinct refs that three records each cannot all fit.
+        groups = poll._MAX_BODY // 300
+        completed = {}
+        number = 0
+        for g in range(groups):
+            for n in range(poll.COMPLETED_TAIL):
+                number += 1
+                completed[f"poll-t-{g}-{n}"] = {
+                    "context": "ci/test",
+                    "ref": f"refs/heads/branch-{g}",
+                    "status_sha": commit(number),
+                    "tested_commit": commit(number),
+                    "seq": number,
+                }
+        payload = state(completed)
+        self.assertGreater(len(json.dumps(payload, separators=(",", ":"))), poll._MAX_BODY)
+        _save_state(self.path, payload)
+        self.assertLessEqual(self.path.stat().st_size, poll._MAX_BODY)
+        kept = _load_state(self.path, REPO)["completed"]
+        self.assertTrue(kept)
+        # The oldest records go first: whatever stayed is newer than whatever went.
+        left = sorted(meta["seq"] for meta in kept.values())
+        self.assertEqual(left, list(range(number - len(left) + 1, number + 1)))
+
+    def test_an_anchored_record_survives_when_the_tail_gives_up_records(self):
+        groups = poll._MAX_BODY // 300
+        completed = {}
+        for n in range(groups * poll.COMPLETED_TAIL):
+            completed[f"poll-t-{n}"] = {
+                "context": "ci/test",
+                "ref": f"refs/heads/branch-{n // poll.COMPLETED_TAIL}",
+                "status_sha": commit(n + 10),
+                "tested_commit": commit(n + 10),
+                "seq": n + 1,
+            }
+        pulls = {"7": {"head": commit(10), "base": commit(1), "merge": commit(2)}}
+        _save_state(self.path, state(completed, pulls=pulls))
+        kept = {meta["status_sha"] for meta in _load_state(self.path, REPO)["completed"].values()}
+        # The oldest record is the open pull request head: it stays.
+        self.assertIn(commit(10), kept)
+
     def test_a_record_without_a_sequence_number_is_not_in_the_tail(self):
         completed = {
             "poll-old": {"context": "ci/test", "ref": "refs/heads/a", **entry(1)},

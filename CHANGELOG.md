@@ -10,8 +10,9 @@ This file does not reconstruct earlier milestones.
 - A completed poll record now carries a sequence number and the ref it ran for.
   When the poll state is too big and is trimmed to what a later pass can still
   need, it also keeps the newest three records of each context and ref, so a
-  retry still finds its base after the branch moved on. Records from before the
-  numbers have none and are trimmed as before.
+  retry still finds its base after the branch moved on. If those records alone
+  do not fit, the oldest of them go first, so a save always fits or fails as
+  before. Records from before the numbers have none and are trimmed as before.
 - The poll state file shrinks in two steps when a save would pass its size
   limit. After dropping the completed record of a commit nothing names, it
   keeps only the records of commits a later pass can still need: the head, base
