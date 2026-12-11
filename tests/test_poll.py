@@ -4189,6 +4189,68 @@ class PollTests(unittest.TestCase):
         self.assertEqual(result["warnings"], [])
         self.assertEqual(self.runs(), 0)
 
+    def _release_and_poll_again(self, previous):
+        """Poll one pull request, lose its run id as a stale claim, poll again.
+
+        ``previous`` is a stored record for the pull request before it is first
+        walked, so the first submission carries ``synchronize``; None makes it
+        ``opened``. Returns the action of each of the two submitted events.
+        """
+
+        tip, head = self._merged_head(9)
+        self.server.branches = [{"name": "main", "commit": {"sha": tip}}]
+        self.poll()
+        self.submits.clear()
+        if previous is not None:
+            saved = json.loads((self.state / "poll.json").read_text())
+            saved["pulls"]["9"] = previous
+            (self.state / "poll.json").write_text(json.dumps(saved))
+        self.server.pulls = [
+            {
+                "number": 9,
+                "user": {"login": "Mona"},
+                "author_association": "MEMBER",
+                "head": {
+                    "sha": head,
+                    "ref": "feature-9",
+                    "repo": {"id": 5150, "full_name": "acme/demo"},
+                },
+                "base": {"sha": tip, "ref": "main", "repo": {"id": 5150, "full_name": "acme/demo"}},
+            }
+        ]
+        self.server.etags["pulls"] = "pulls-2"
+        self.poll(allow_pr_workflow=["MEMBER"])
+        pulled = [item for item in self.submits if item["event_name"] == "pull_request"]
+        self.assertEqual(len(pulled), 1)
+        first = pulled[0]["event"]["action"]
+        # The worker holds the run, but the poll state never got its id.
+        saved = json.loads((self.state / "poll.json").read_text())
+        for entry in saved["submissions"]:
+            entry.pop("run_id", None)
+            entry.pop("pending", None)
+            entry["state"] = "claimed"
+            entry["claimed_at"] = "2026-11-28T12:00:00+00:00"
+        saved["completed"] = {}
+        (self.state / "poll.json").write_text(json.dumps(saved))
+        self.submits.clear()
+        self.server.etags["pulls"] = "pulls-3"
+        later = datetime(2026, 11, 28, 14, 0, tzinfo=UTC)
+        self.poll(clock=later, allow_pr_workflow=["MEMBER"])
+        again = [item for item in self.submits if item["event_name"] == "pull_request"]
+        self.assertEqual(len(again), 1)
+        return first, again[0]["event"]["action"]
+
+    def test_a_released_claim_places_an_opened_pull_request_as_opened_again(self):
+        self.assertEqual(self._release_and_poll_again(None), ("opened", "opened"))
+        # The branch run and the pull request run; the re-place made no third.
+        self.assertEqual(self.runs(), 2)
+
+    def test_a_released_claim_places_a_synchronized_pull_request_as_synchronize_again(self):
+        old = "0" * 40
+        previous = {"head": old, "base": old, "merge": old, "commits": "trusted"}
+        self.assertEqual(self._release_and_poll_again(previous), ("synchronize", "synchronize"))
+        self.assertEqual(self.runs(), 2)
+
     def test_a_feature_file_does_not_warn_when_the_workflow_flag_is_set(self):
         tip, head = self._merged_head(9)
         self.server.pulls = [
