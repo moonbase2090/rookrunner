@@ -13,6 +13,12 @@ This file does not reconstruct earlier milestones.
   to GitHub-hosted runners while it is stopped. A busy fallback leaves a run
   with an active job alone, requires the hosted switch to succeed, and re-runs
   the whole run so its routing job can select GitHub-hosted.
+- A completed poll record now carries a sequence number and the ref it ran for.
+  When the poll state is too big and is trimmed to what a later pass can still
+  need, it also keeps the newest three records of each context and ref, so a
+  retry still finds its base after the branch moved on. If those records alone
+  do not fit, the oldest of them go first, so a save always fits or fails as
+  before. Records from before the numbers have none and are trimmed as before.
 - Regression tests cover a stored plan whose upload step holds a `retention-days`
   of 0, 91 or an empty value, `compression-level`, or another unknown input:
   the executor does not accept it. The owned-upload design now says an omitted

@@ -98,6 +98,84 @@ class StateSizeTest(unittest.TestCase):
         # The tips themselves stay: they are how a pass knows it has seen a push.
         self.assertEqual(len(loaded["tips"]), len(payload["tips"]))
 
+    def test_the_newest_records_of_each_context_and_ref_survive_a_trim(self):
+        payload = self.stale_tip_state()
+        completed = payload["completed"]
+        # Ten numbered records for two refs of one context and for another context.
+        groups = [
+            ("ci/test", "refs/heads/a"),
+            ("ci/test", "refs/heads/b"),
+            ("ci/other", "refs/heads/a"),
+        ]
+        keys = {}
+        for g, (context, ref) in enumerate(groups):
+            for n in range(10):
+                key = f"poll-tail-{g}-{n:02d}"
+                number = 900000 + g * 10 + n
+                completed[key] = {
+                    "context": context,
+                    "ref": ref,
+                    "status_sha": commit(number),
+                    "tested_commit": commit(number),
+                    "seq": n + 1,
+                }
+                keys[(g, n)] = key
+        _save_state(self.path, payload)
+        kept = set(_load_state(self.path, REPO)["completed"])
+        newest = {keys[(g, n)] for g in range(3) for n in (7, 8, 9)}
+        older = {keys[(g, n)] for g in range(3) for n in range(7)}
+        self.assertTrue(newest <= kept)
+        self.assertFalse(older & kept)
+
+    def test_a_tail_too_big_for_the_limit_gives_up_its_oldest_records(self):
+        # Enough distinct refs that three records each cannot all fit.
+        groups = poll._MAX_BODY // 300
+        completed = {}
+        number = 0
+        for g in range(groups):
+            for n in range(poll.COMPLETED_TAIL):
+                number += 1
+                completed[f"poll-t-{g}-{n}"] = {
+                    "context": "ci/test",
+                    "ref": f"refs/heads/branch-{g}",
+                    "status_sha": commit(number),
+                    "tested_commit": commit(number),
+                    "seq": number,
+                }
+        payload = state(completed)
+        self.assertGreater(len(json.dumps(payload, separators=(",", ":"))), poll._MAX_BODY)
+        _save_state(self.path, payload)
+        self.assertLessEqual(self.path.stat().st_size, poll._MAX_BODY)
+        kept = _load_state(self.path, REPO)["completed"]
+        self.assertTrue(kept)
+        # The oldest records go first: whatever stayed is newer than whatever went.
+        left = sorted(meta["seq"] for meta in kept.values())
+        self.assertEqual(left, list(range(number - len(left) + 1, number + 1)))
+
+    def test_an_anchored_record_survives_when_the_tail_gives_up_records(self):
+        groups = poll._MAX_BODY // 300
+        completed = {}
+        for n in range(groups * poll.COMPLETED_TAIL):
+            completed[f"poll-t-{n}"] = {
+                "context": "ci/test",
+                "ref": f"refs/heads/branch-{n // poll.COMPLETED_TAIL}",
+                "status_sha": commit(n + 10),
+                "tested_commit": commit(n + 10),
+                "seq": n + 1,
+            }
+        pulls = {"7": {"head": commit(10), "base": commit(1), "merge": commit(2)}}
+        _save_state(self.path, state(completed, pulls=pulls))
+        kept = {meta["status_sha"] for meta in _load_state(self.path, REPO)["completed"].values()}
+        # The oldest record is the open pull request head: it stays.
+        self.assertIn(commit(10), kept)
+
+    def test_a_record_without_a_sequence_number_is_not_in_the_tail(self):
+        completed = {
+            "poll-old": {"context": "ci/test", "ref": "refs/heads/a", **entry(1)},
+            "poll-new": {"context": "ci/test", "ref": "refs/heads/a", "seq": 1, **entry(2)},
+        }
+        self.assertEqual(poll._newest_records(completed), {"poll-new"})
+
     def test_a_state_under_the_cap_keeps_records_that_only_a_branch_tip_names(self):
         completed = {f"poll-{n:064x}": entry(n) for n in range(50)}
         tips = {f"refs/heads/branch-{n}": commit(n) for n in range(50)}
