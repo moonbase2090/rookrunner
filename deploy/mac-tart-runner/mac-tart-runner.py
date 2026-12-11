@@ -99,15 +99,15 @@ def count_macos(vms, os_of):
     return n
 
 
-def fallback_decision(run_jobs, job_id, waited_s, already_sent, switch_ok, limit_s=None):
+def fallback_decision(run_jobs, job_id, waited_s, already_sent, limit_s=None):
     """Whether to cancel and re-run a run so its waiting macOS job goes hosted.
 
     run_jobs: the run's latest jobs. Never cancels a run in which any job has
-    started, a job that is no longer queued, a job already moved once, a job
-    that has not waited long enough, or when the switch could not be set.
+    started, a job that is no longer queued, a job already moved once, or a job
+    that has not waited long enough.
     """
     limit_s = FALLBACK_WAIT_S if limit_s is None else limit_s
-    if already_sent or not switch_ok or waited_s < limit_s:
+    if already_sent or waited_s < limit_s:
         return False
     me = [j for j in run_jobs if j.get("id") == job_id]
     if not me or me[0].get("status") != "queued":
@@ -440,16 +440,11 @@ class Poller:
                 run_jobs = gh_json(
                     f"repos/{repo}/actions/runs/{run_id}/jobs?filter=latest&per_page=100"
                 ).get("jobs", [])
-                if any(j.get("status") == "in_progress" for j in run_jobs):
-                    continue  # something in this run is running; try again later
-                switch_ok = self.set_switch("hosted")
-                if not fallback_decision(run_jobs, job_id, waited, False, switch_ok):
-                    if switch_ok:
-                        self.set_switch("tart")
-                    else:
-                        log(f"{repo}: could not switch to hosted; not moving job {job_id}")
+                if not fallback_decision(run_jobs, job_id, waited, job_id in self.fallback_sent):
+                    continue  # job started, left the queue, or its run is still active
+                if not self.set_switch("hosted"):
+                    log(f"{repo}: could not switch to hosted; not moving job {job_id}")
                     continue
-                self.fallback_sent.add(job_id)
                 self.hold_hosted_until = time.time() + 20 * 60
                 self.hold_runs = []
                 c = run(["gh", "run", "cancel", str(run_id), "--repo", repo], timeout=60)
@@ -469,17 +464,11 @@ class Poller:
                     self.hold_hosted_until = 0
                     self.set_switch("tart")
                     return
-                # A full re-run, not rerun-failed-jobs: the routing job passed, and
-                # re-running only failed jobs would reuse its earlier "mac" choice.
-                r = run(
-                    ["gh", "api", "-X", "POST", f"repos/{repo}/actions/runs/{run_id}/rerun"],
-                    timeout=60,
+                gh_json(
+                    f"repos/{repo}/actions/runs/{run_id}/rerun-failed-jobs",
+                    method="POST",
                 )
-                if r.returncode:
-                    log(f"{repo}: rerun of {run_id} failed: {r.stderr.strip()[:200]}")
-                    self.hold_hosted_until = 0
-                    self.set_switch("tart")
-                    return
+                self.fallback_sent.add(job_id)
                 time.sleep(5)
                 latest = gh_json(f"repos/{repo}/actions/runs/{run_id}")
                 self.hold_runs = [(run_id, latest.get("run_attempt", 1))]

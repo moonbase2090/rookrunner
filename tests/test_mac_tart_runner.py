@@ -2,7 +2,9 @@
 
 from pathlib import Path
 import runpy
+import subprocess
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 M = runpy.run_path(str(ROOT / "deploy/mac-tart-runner/mac-tart-runner.py"))
@@ -149,10 +151,6 @@ class ParseTimeTests(unittest.TestCase):
         self.assertEqual(M["parse_time"]("1970-01-01T00:10:00Z"), 600)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class FallbackDecisionTests(unittest.TestCase):
     decide = staticmethod(M["fallback_decision"])
 
@@ -163,19 +161,102 @@ class FallbackDecisionTests(unittest.TestCase):
         ]
 
     def test_long_wait_with_nothing_running_falls_back(self):
-        self.assertTrue(self.decide(self.jobs(), 1, 601, False, True, 600))
+        self.assertTrue(self.decide(self.jobs(), 1, 601, False, 600))
 
     def test_short_wait_is_left_alone(self):
-        self.assertFalse(self.decide(self.jobs(), 1, 599, False, True, 600))
+        self.assertFalse(self.decide(self.jobs(), 1, 599, False, 600))
 
     def test_run_with_a_running_job_is_not_cancelled(self):
-        self.assertFalse(self.decide(self.jobs(other="in_progress"), 1, 900, False, True, 600))
-
-    def test_failed_switch_does_not_cancel(self):
-        self.assertFalse(self.decide(self.jobs(), 1, 900, False, False, 600))
+        self.assertFalse(self.decide(self.jobs(other="in_progress"), 1, 900, False, 600))
 
     def test_job_already_moved_is_not_moved_again(self):
-        self.assertFalse(self.decide(self.jobs(), 1, 900, True, True, 600))
+        self.assertFalse(self.decide(self.jobs(), 1, 900, True, 600))
 
     def test_job_that_started_meanwhile_is_not_cancelled(self):
-        self.assertFalse(self.decide(self.jobs(mine="in_progress"), 1, 900, False, True, 600))
+        self.assertFalse(self.decide(self.jobs(mine="in_progress"), 1, 900, False, 600))
+
+
+Poller = M["Poller"]
+
+
+class FakeFallbackGh:
+    def __init__(self, other_status="completed"):
+        self.calls = []
+        self.other_status = other_status
+
+    def __call__(self, path, method="GET", fields=None):
+        self.calls.append((method, path))
+        if path == "repos/o/r/actions/jobs/5":
+            return {"run_id": 11}
+        if path == "repos/o/r/actions/runs/11/jobs?filter=latest&per_page=100":
+            return {
+                "jobs": [
+                    {"id": 5, "status": "queued"},
+                    {"id": 6, "status": self.other_status},
+                ]
+            }
+        if path == "repos/o/r/actions/runs/11":
+            return {"status": "completed", "run_attempt": 2}
+        if path == "repos/o/r/actions/runs/11/rerun-failed-jobs" and method == "POST":
+            raise RuntimeError("request failed")
+        raise AssertionError(f"unexpected GitHub request: {method} {path}")
+
+
+class FallbackFlowTests(unittest.TestCase):
+    def poller(self, switch_result):
+        poller = Poller("unused-runner.tar.gz")
+        switches = []
+        poller.set_switch = lambda value: switches.append(value) or switch_result
+        return poller, switches
+
+    def run_fallback(self, poller, gh):
+        commands = []
+
+        def fake_run(cmd, **_kwargs):
+            commands.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        namespace = Poller.fall_back.__globals__
+        with (
+            patch.dict(namespace, {"gh_json": gh, "run": fake_run}),
+            patch.object(M["time"], "time", return_value=1000.0),
+            patch.object(M["time"], "sleep"),
+        ):
+            poller.fall_back("o/r", [(5, "1970-01-01T00:00:00Z")])
+        return commands
+
+    def test_running_job_skips_switch_and_cancel(self):
+        poller, switches = self.poller(True)
+        gh = FakeFallbackGh(other_status="in_progress")
+
+        commands = self.run_fallback(poller, gh)
+
+        self.assertEqual(switches, [])
+        self.assertEqual(commands, [])
+        self.assertNotIn(5, poller.fallback_sent)
+
+    def test_failed_switch_does_not_cancel_or_rerun(self):
+        poller, switches = self.poller(False)
+        gh = FakeFallbackGh()
+
+        commands = self.run_fallback(poller, gh)
+
+        self.assertEqual(switches, ["hosted"])
+        self.assertEqual(commands, [])
+        self.assertFalse(any("rerun-failed-jobs" in path for _, path in gh.calls))
+
+    def test_failed_rerun_restores_tart_and_does_not_mark_job_moved(self):
+        poller, switches = self.poller(True)
+        gh = FakeFallbackGh()
+
+        commands = self.run_fallback(poller, gh)
+
+        self.assertEqual(switches, ["hosted", "tart"])
+        self.assertEqual(commands, [["gh", "run", "cancel", "11", "--repo", "o/r"]])
+        self.assertIn(("POST", "repos/o/r/actions/runs/11/rerun-failed-jobs"), gh.calls)
+        self.assertEqual(poller.hold_hosted_until, 0)
+        self.assertNotIn(5, poller.fallback_sent)
+
+
+if __name__ == "__main__":
+    unittest.main()

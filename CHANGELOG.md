@@ -10,7 +10,9 @@ This file does not reconstruct earlier milestones.
 - `deploy/mac-tart-runner` runs macOS CI jobs on a Mac, one job per fresh
   Tart VM that is deleted when the job ends. It uses single-use runners scoped
   to one repository, keeps a VM slot free for other work, and sends jobs back
-  to GitHub-hosted runners while it is stopped.
+  to GitHub-hosted runners while it is stopped. A busy fallback leaves a run
+  with an active job alone, requires the hosted switch to succeed, and retries
+  only failed jobs.
 - Regression tests cover a stored plan whose upload step holds a `retention-days`
   of 0, 91 or an empty value, `compression-level`, or another unknown input:
   the executor does not accept it. The owned-upload design now says an omitted
