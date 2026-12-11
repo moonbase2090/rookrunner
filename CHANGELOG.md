@@ -7,6 +7,11 @@ This file does not reconstruct earlier milestones.
 
 ## [Unreleased]
 
+- The Mac CI poller serves several repositories, in the order of
+  `MAC_CI_REPOS`. A macOS job that has waited 5 minutes for a GitHub-hosted
+  runner is moved to the Mac, even while the Mac is busy, and queues behind
+  the running VM. The busy-to-hosted fallback is off unless
+  `MAC_CI_BUSY_FALLBACK=1`; GitHub-hosted is used when the Mac is offline.
 - A worker can keep a copy of each finished run off the host, in an
   S3-compatible bucket: the run record, its masked output, and the worker's
   journal lines for the run's time window. `run.get`, `run.logs` and the

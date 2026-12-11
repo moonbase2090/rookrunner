@@ -69,15 +69,18 @@ minutes. The poller writes the heartbeat every 2 minutes. If the Mac is off,
 asleep, logged out, or the poller is not running, the heartbeat goes stale and
 new jobs use GitHub-hosted macOS.
 
-When the Mac is up but busy, a job can wait behind the one CI VM. If a job has
-waited 10 minutes and the Mac cannot start a VM for it, the poller checks that
-no job in its run is in progress and that it can set `MAC_CI_RUNNER` to
-`hosted`. Otherwise it leaves the run alone. It cancels and re-runs the whole
-run so the routing job can select the hosted runner; the poller sets `tart`
-again once that routing job has finished.
+The Mac is preferred. A job that has waited 5 minutes for a GitHub-hosted
+macOS runner moves to the Mac, even while the Mac is running another VM: it
+queues behind that VM and the VM limit still applies. The poller does this only
+when the repository's `MAC_CI_RUNNER` is `tart`, the heartbeat is fresh, and no
+job in the run is in progress. It cancels and re-runs the whole run so the
+routing job picks the Mac. Each job is moved once. The poller serves every
+repository in `MAC_CI_REPOS`, and the order of that list is the order in which
+repositories get the next free VM.
 
-The busy fallback handles one repository; with several in `MAC_CI_REPOS`,
-the hold on `hosted` is shared between them.
+A busy-to-hosted fallback exists but is off. Set `MAC_CI_BUSY_FALLBACK=1` to
+enable it; it sends a job to GitHub-hosted after 10 minutes of waiting when the
+Mac cannot start a VM for it.
 
 A job already queued for the Mac when the Mac goes away stays queued. A
 scheduled workflow in the repository re-runs such a job after 20 minutes if
