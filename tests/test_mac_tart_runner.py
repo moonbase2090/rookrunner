@@ -197,8 +197,6 @@ class FakeFallbackGh:
             }
         if path == "repos/o/r/actions/runs/11":
             return {"status": "completed", "run_attempt": 2}
-        if path == "repos/o/r/actions/runs/11/rerun-failed-jobs" and method == "POST":
-            raise RuntimeError("request failed")
         raise AssertionError(f"unexpected GitHub request: {method} {path}")
 
 
@@ -209,12 +207,13 @@ class FallbackFlowTests(unittest.TestCase):
         poller.set_switch = lambda value: switches.append(value) or switch_result
         return poller, switches
 
-    def run_fallback(self, poller, gh):
+    def run_fallback(self, poller, gh, rerun_rc=0):
         commands = []
 
         def fake_run(cmd, **_kwargs):
             commands.append(cmd)
-            return subprocess.CompletedProcess(cmd, 0, "", "")
+            rc = rerun_rc if cmd[:4] == ["gh", "api", "-X", "POST"] else 0
+            return subprocess.CompletedProcess(cmd, rc, "", "rerun failed" if rc else "")
 
         namespace = Poller.fall_back.__globals__
         with (
@@ -243,17 +242,18 @@ class FallbackFlowTests(unittest.TestCase):
 
         self.assertEqual(switches, ["hosted"])
         self.assertEqual(commands, [])
-        self.assertFalse(any("rerun-failed-jobs" in path for _, path in gh.calls))
+        self.assertFalse(any(c[:4] == ["gh", "api", "-X", "POST"] for c in commands))
 
     def test_failed_rerun_restores_tart_and_does_not_mark_job_moved(self):
         poller, switches = self.poller(True)
         gh = FakeFallbackGh()
 
-        commands = self.run_fallback(poller, gh)
+        commands = self.run_fallback(poller, gh, rerun_rc=1)
 
         self.assertEqual(switches, ["hosted", "tart"])
-        self.assertEqual(commands, [["gh", "run", "cancel", "11", "--repo", "o/r"]])
-        self.assertIn(("POST", "repos/o/r/actions/runs/11/rerun-failed-jobs"), gh.calls)
+        self.assertEqual(commands[0], ["gh", "run", "cancel", "11", "--repo", "o/r"])
+        self.assertIn(["gh", "api", "-X", "POST", "repos/o/r/actions/runs/11/rerun"], commands)
+        self.assertFalse(any("rerun-failed-jobs" in " ".join(c) for c in commands))
         self.assertEqual(poller.hold_hosted_until, 0)
         self.assertNotIn(5, poller.fallback_sent)
 

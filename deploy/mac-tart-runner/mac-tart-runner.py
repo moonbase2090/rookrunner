@@ -464,10 +464,15 @@ class Poller:
                     self.hold_hosted_until = 0
                     self.set_switch("tart")
                     return
-                gh_json(
-                    f"repos/{repo}/actions/runs/{run_id}/rerun-failed-jobs",
-                    method="POST",
+                # A full re-run, not rerun-failed-jobs: the routing job already
+                # passed with "mac", and re-running only failed jobs keeps that
+                # output, which would send the macOS leg back to the Mac.
+                r = run(
+                    ["gh", "api", "-X", "POST", f"repos/{repo}/actions/runs/{run_id}/rerun"],
+                    timeout=60,
                 )
+                if r.returncode:
+                    raise RuntimeError(f"rerun of {run_id} failed: {r.stderr.strip()[:200]}")
                 self.fallback_sent.add(job_id)
                 time.sleep(5)
                 latest = gh_json(f"repos/{repo}/actions/runs/{run_id}")
