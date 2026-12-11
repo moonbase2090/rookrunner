@@ -21,8 +21,19 @@ looks for queued jobs in the configured repositories that ask for the
 5. waits for the one job to finish (or 15 minutes with no job, or 3 hours in
    total), then removes the runner, stops the VM and deletes it.
 
-VMs left behind by a crash are deleted on the next start. Nothing is reused
-between jobs.
+VMs left behind by a crash or a failed delete are deleted on the next start
+and every few minutes while it runs. Only names that match the poller's own
+pattern are touched. Nothing is reused between jobs.
+
+What the VM can and cannot reach:
+
+- Inside the VM, the runner gets the single-use config as a command-line
+  argument, so a job step could read it. It is already registered and good
+  for that one job, so this exposes nothing new.
+- The VM uses Tart's default shared network. It can reach the internet and
+  the Mac's local network, like any machine on that network. It has no host
+  folders, keys or sockets. Tart's softnet mode could narrow the network
+  later.
 
 ## Sharing the Mac with other VMs
 
