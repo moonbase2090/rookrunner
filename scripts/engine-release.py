@@ -313,7 +313,12 @@ def main(argv=None):
             activate(args.root, args.commit)
         elif args.command == "inspect":
             sys.path.insert(0, str(ROOT / "src"))
-            from execution_core.engine_fleet import inspect_fleet, stable_releases
+            from execution_core.engine_fleet import (
+                format_inspection_table,
+                inspect_fleet,
+                inspection_exit_code,
+                stable_releases,
+            )
 
             from execution_core.engine_fleet import _load_inventory
 
@@ -322,27 +327,10 @@ def main(argv=None):
             releases = {repo: stable_releases(repo) for repo in repositories}
             report = inspect_fleet(args.inventory, releases_by_repository=releases)
             if args.format == "table":
-                print("REPOSITORY                 RUNNING  LATEST RELEASE  LAG  STATUS")
-                for unit in report:
-                    repo = unit["repository"] or unit["unit"]
-                    lag = "?" if unit["release_lag"] is None else str(unit["release_lag"])
-                    state = unit["release_status"]
-                    latest_label = unit["latest_release_kind"] or "unknown"
-                    print(
-                        f"{repo:<27} {unit['running_version'] or '?'!s:<8} "
-                        f"{unit['latest_release_version'] or '?'!s:<14} {lag:<4} "
-                        f"{state} ({latest_label})"
-                    )
+                print(format_inspection_table(report))
             else:
                 print(json.dumps(report, sort_keys=True, separators=(",", ":")))
-            return (
-                1
-                if any(
-                    unit["status"] != "ok" or unit["release_status"] in {"warning", "unknown"}
-                    for unit in report
-                )
-                else 0
-            )
+            return inspection_exit_code(report)
         elif args.command == "rollout":
             sys.path.insert(0, str(ROOT / "src"))
             from execution_core.engine_fleet import _load_inventory

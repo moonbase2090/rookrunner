@@ -88,5 +88,7 @@ status. It prefers the newest non-draft stable release by semver tag; when a
 repository has only prereleases it uses the newest published prerelease and
 labels it `latest published`. More than one release behind is a warning. The
 JSON report is the machine interface; `--format table` renders the same rows
-for operators. If no releases are available, the status is `unknown`. This
-does not add a separate fleet dashboard contract.
+for operators. If no releases are available for a tracked repository, the
+status is `unknown`; units without a repository are `not_tracked` and do not
+fail the health exit code. This does not add a separate fleet dashboard
+contract.

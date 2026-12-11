@@ -260,7 +260,10 @@ def inspect_fleet(inventory_path, *, ssh=subprocess.run, releases_by_repository=
         repo = unit.get("repository")
         version = item["engine"].get("package_version") if item["engine"] else None
         releases = releases_by_repository.get(repo) if repo else None
-        latest, lag, release_status = _release_drift(version, releases)
+        if repo:
+            latest, lag, release_status = _release_drift(version, releases)
+        else:
+            latest, lag, release_status = None, None, "not_tracked"
         item.update(
             repository=repo,
             running_version=version,
@@ -271,3 +274,31 @@ def inspect_fleet(inventory_path, *, ssh=subprocess.run, releases_by_repository=
         )
         report.append(item)
     return report
+
+
+def format_inspection_table(report):
+    """Render the stable human-readable summary used by the inspect command."""
+    lines = ["REPOSITORY                 RUNNING  LATEST RELEASE  LAG  STATUS"]
+    for unit in report:
+        repo = unit["repository"] or unit["unit"]
+        lag = "?" if unit["release_lag"] is None else str(unit["release_lag"])
+        state = unit["release_status"]
+        latest_label = unit["latest_release_kind"] or (
+            "n/a" if state == "not_tracked" else "unknown"
+        )
+        lines.append(
+            f"{repo:<27} {unit['running_version'] or '?':<8} "
+            f"{unit['latest_release_version'] or '?':<14} {lag:<4} "
+            f"{state} ({latest_label})"
+        )
+    return "\n".join(lines)
+
+
+def inspection_exit_code(report):
+    """Return nonzero for unhealthy units or unresolved tracked release status."""
+    return int(
+        any(
+            unit["status"] != "ok" or unit["release_status"] in {"warning", "unknown"}
+            for unit in report
+        )
+    )
