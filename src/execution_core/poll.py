@@ -317,6 +317,55 @@ def resubmit_after_setup_refusal(caller, params, submitted):
     return caller("run.submit", {**params, "submission_key": retry})
 
 
+def submit_run(caller, params):
+    """Submit a run; when the worker holds this key under the other pull action, use that.
+
+    A pull request event says ``opened`` or ``synchronize``. A claim whose run
+    id was lost is placed again under the same key, and the worker refuses the
+    submit when the event differs. The state that kept the first action may be
+    missing (written before it was kept), so the only difference left is the
+    action: try the other one once, and keep it in ``params`` for what follows.
+    """
+
+    try:
+        return caller("run.submit", params)
+    except PollError as exc:
+        event = params.get("event")
+        other = {"opened": "synchronize", "synchronize": "opened"}.get(
+            event.get("action") if isinstance(event, dict) else None
+        )
+        if (
+            exc.kind != "IDEMPOTENCY_CONFLICT"
+            or not str(exc).endswith("differing fields: event")
+            or params.get("event_name") != "pull_request"
+            or other is None
+        ):
+            raise
+        flipped = {**params, "event": {**event, "action": other}}
+        if "activity_type" in params:
+            flipped["activity_type"] = other
+        result = caller("run.submit", flipped)
+        params.update(flipped)
+        return result
+
+
+def _pull_activity(seen, merge=None):
+    """The activity a pull request's event carries.
+
+    ``opened`` the first time the pull request is seen, ``synchronize`` when a
+    saved record exists. A record trimmed to its action (a released claim)
+    keeps what the first submission sent for the merge commit it was released
+    for, so a re-place sends the same event. Any other merge commit is a push
+    to a pull request already seen: ``synchronize``.
+    """
+
+    if not isinstance(seen, dict):
+        return "opened"
+    if "head" not in seen and seen.get("released") == merge and seen.get("action") == "opened":
+        return "opened"
+    return "synchronize"
+
+
 def submission_key(repository, event, sha, workflow, job, tick=None):
     """Key built from the repository, event, tested SHA, workflow, and job.
 
@@ -2615,7 +2664,7 @@ class Pass:
         repo = self._repository_body()
         if repo is None:
             return False
-        activity = "opened" if seen is None else "synchronize"
+        activity = _pull_activity(seen, merge)
         pull_request = {
             "head": {
                 "sha": head_sha,
@@ -2659,6 +2708,7 @@ class Pass:
                 "base": base_sha,
                 "merge": merge,
                 "commits": verdict,
+                "action": activity,
             }
             self._checkpoint()
         if not self._signoff(number, head_sha, base_sha, item):
@@ -3367,7 +3417,7 @@ class Pass:
                 self._remote_checkout(tested)
             try:
                 submitted = resubmit_after_setup_refusal(
-                    self.caller, params, self.caller("run.submit", params)
+                    self.caller, params, submit_run(self.caller, params)
                 )
             except PollError as exc:
                 absent = _absent_reason(exc, job_id)
@@ -3580,7 +3630,7 @@ class Pass:
             return self._host_failed(claimed, place, waiting, ref, params, release=True)
         try:
             submitted = resubmit_after_setup_refusal(
-                self.caller, params, self.caller("run.submit", params)
+                self.caller, params, submit_run(self.caller, params)
             )
         except PollError as exc:
             absent = _absent_reason(exc, job_id)
@@ -3934,6 +3984,12 @@ class Pass:
                 item for item in self.state["submissions"] if item is not entry
             ]
             self._forget_seen(entry.get("tested_commit"))
+            # The lists answer 304 while nothing on GitHub changed, which would
+            # skip the walk that places the job again.
+            etags = self.state.get("etags")
+            if isinstance(etags, dict):
+                etags.pop("pulls", None)
+                etags.pop("branches", None)
             changed = True
             row = {
                 "reason": "claim_released",
@@ -3970,7 +4026,13 @@ class Pass:
                 for key, seen in pulls.items()
                 if isinstance(seen, dict) and seen.get("merge") == tested
             ]:
-                del pulls[number]
+                # Keep the action the first submission used. The worker may hold
+                # a run under the same key, and a different action in the event
+                # makes the submit a conflict that aborts the pass.
+                pulls[number] = {
+                    "action": pulls[number].get("action", "synchronize"),
+                    "released": tested,
+                }
         tips = self.state.get("tips")
         if isinstance(tips, dict):
             for ref in [ref for ref, sha in tips.items() if sha == tested]:

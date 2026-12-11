@@ -434,10 +434,58 @@ class StaleClaimTests(unittest.TestCase):
             passed.state["tips"] = {"refs/heads/x": merge, "refs/heads/y": other}
             with contextlib.redirect_stderr(io.StringIO()):
                 passed._release_stale_claims()
-            self.assertEqual(list(passed.state["pulls"]), ["8"])
+            # The pull request is walked again (no head or base to match), and
+            # its record keeps only the action its first submission used.
+            self.assertEqual(
+                passed.state["pulls"],
+                {
+                    "7": {"action": "synchronize", "released": merge},
+                    "8": {"head": "h", "base": "b", "merge": other},
+                },
+            )
             self.assertEqual(passed.state["tips"], {"refs/heads/y": other})
             saved = json.loads((Path(directory) / "poll.json").read_text())
-            self.assertEqual(list(saved["pulls"]), ["8"])
+            self.assertEqual(saved["pulls"]["7"], {"action": "synchronize", "released": merge})
+
+    def test_a_released_claim_keeps_the_action_its_first_submission_sent(self):
+        now = datetime(2026, 11, 28, 12, 0, tzinfo=UTC)
+        old = (now - timedelta(seconds=poll_module.CLAIM_STALE_SECONDS)).isoformat()
+        opened, pushed, legacy = "1" * 40, "2" * 40, "3" * 40
+        entries = [
+            self._claim(letter, claimed_at=old, tested_commit=commit)
+            for letter, commit in (("a", opened), ("b", pushed), ("c", legacy))
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            passed = self._pass(directory, entries, now)
+            passed.state["pulls"] = {
+                "7": {"head": "h", "base": "b", "merge": opened, "action": "opened"},
+                "8": {"head": "h", "base": "b", "merge": pushed, "action": "synchronize"},
+                "9": {"head": "h", "base": "b", "merge": legacy},
+            }
+            with contextlib.redirect_stderr(io.StringIO()):
+                passed._release_stale_claims()
+            pulls = passed.state["pulls"]
+            self.assertEqual(poll_module._pull_activity(pulls["7"], opened), "opened")
+            # A later merge commit on the same pull request is a push.
+            self.assertEqual(poll_module._pull_activity(pulls["7"], "4" * 40), "synchronize")
+            self.assertEqual(poll_module._pull_activity(pulls["8"], pushed), "synchronize")
+            self.assertEqual(poll_module._pull_activity(pulls["9"], legacy), "synchronize")
+
+    def test_a_released_claim_makes_the_lists_answer_in_full_next_pass(self):
+        now = datetime(2026, 11, 28, 12, 0, tzinfo=UTC)
+        old = (now - timedelta(seconds=poll_module.CLAIM_STALE_SECONDS)).isoformat()
+        with tempfile.TemporaryDirectory() as directory:
+            passed = self._pass(directory, [self._claim("a", claimed_at=old)], now)
+            passed.state["etags"] = {"pulls": "p", "branches": "b", "pulls_paged": False}
+            with contextlib.redirect_stderr(io.StringIO()):
+                passed._release_stale_claims()
+            self.assertEqual(passed.state["etags"], {"pulls_paged": False})
+
+    def test_a_pull_request_activity_is_opened_only_when_it_was_never_seen(self):
+        self.assertEqual(poll_module._pull_activity(None), "opened")
+        # A later push to a pull request first seen as opened is a synchronize.
+        saved = {"head": "h", "base": "b", "merge": "m", "action": "opened"}
+        self.assertEqual(poll_module._pull_activity(saved), "synchronize")
 
     def test_a_young_claim_keeps_its_pull_request_and_tip(self):
         now = datetime(2026, 11, 28, 12, 0, tzinfo=UTC)
@@ -851,6 +899,8 @@ class PollTests(unittest.TestCase):
         self.assertEqual(len(pull), 1)
         self.assertEqual(self.runs(), 2)
         self.assertEqual(self.submits[0]["activity_type"], "opened")
+        saved = json.loads((self.state / "poll.json").read_text())
+        self.assertEqual(saved["pulls"]["7"]["action"], "opened")
         posted = json.loads(self.posts()[0]["body"])
         self.assertEqual(posted["state"], "pending")
         self.assertTrue(self.posts()[0]["path"].endswith("/" + head))
@@ -4150,6 +4200,95 @@ class PollTests(unittest.TestCase):
         result = self.poll(allow_pr_workflow=["OWNER", "MEMBER", "COLLABORATOR", "OWNER"])
         self.assertEqual(result["warnings"], [])
         self.assertEqual(self.runs(), 0)
+
+    def _release_and_poll_again(self, previous, legacy=False, push=False):
+        """Poll one pull request, lose its run id as a stale claim, poll again.
+
+        ``previous`` is a stored record for the pull request before it is first
+        walked, so the first submission carries ``synchronize``; None makes it
+        ``opened``. ``legacy`` removes the saved action, as state written
+        before it was kept has none. ``push`` moves the pull request to a new
+        head between the release and the second poll. Returns the action of
+        each of the two submitted events. The pull request list answers 304 on
+        the second poll, as it does when nothing changed on GitHub.
+        """
+
+        tip, head = self._merged_head(9)
+        self.server.branches = [{"name": "main", "commit": {"sha": tip}}]
+        self.poll()
+        self.submits.clear()
+        if previous is not None:
+            saved = json.loads((self.state / "poll.json").read_text())
+            saved["pulls"]["9"] = previous
+            (self.state / "poll.json").write_text(json.dumps(saved))
+        pull = {
+            "number": 9,
+            "user": {"login": "Mona"},
+            "author_association": "MEMBER",
+            "head": {
+                "sha": head,
+                "ref": "feature-9",
+                "repo": {"id": 5150, "full_name": "acme/demo"},
+            },
+            "base": {"sha": tip, "ref": "main", "repo": {"id": 5150, "full_name": "acme/demo"}},
+        }
+        self.server.pulls = [pull]
+        self.server.etags["pulls"] = "pulls-2"
+        self.poll(allow_pr_workflow=["MEMBER"])
+        pulled = [item for item in self.submits if item["event_name"] == "pull_request"]
+        self.assertEqual(len(pulled), 1)
+        first = pulled[0]["event"]["action"]
+        # The worker holds the run, but the poll state never got its id.
+        saved = json.loads((self.state / "poll.json").read_text())
+        for entry in saved["submissions"]:
+            entry.pop("run_id", None)
+            entry.pop("pending", None)
+            entry["state"] = "claimed"
+            entry["claimed_at"] = "2026-11-28T12:00:00+00:00"
+        saved["completed"] = {}
+        if legacy:
+            saved["pulls"]["9"].pop("action")
+        (self.state / "poll.json").write_text(json.dumps(saved))
+        self.submits.clear()
+        if push:
+            _, moved = self._merged_head(11)
+            moved_base = _git(self.seed, "rev-parse", "HEAD^1").stdout.strip()
+            _git(self.seed, "push", "--force", "origin", "HEAD:refs/pull/9/merge")
+            pull["head"]["sha"] = moved
+            pull["base"]["sha"] = moved_base
+            self.server.etags["pulls"] = "pulls-3"
+        later = datetime(2026, 11, 28, 14, 0, tzinfo=UTC)
+        self.poll(clock=later, allow_pr_workflow=["MEMBER"])
+        again = [item for item in self.submits if item["event_name"] == "pull_request"]
+        # A first guess the worker refuses is followed by one it accepts.
+        self.assertIn(len(again), (1, 2))
+        return first, again[-1]["event"]["action"]
+
+    def test_a_released_claim_places_an_opened_pull_request_as_opened_again(self):
+        self.assertEqual(self._release_and_poll_again(None), ("opened", "opened"))
+        # The branch run and the pull request run; the re-place made no third.
+        self.assertEqual(self.runs(), 2)
+
+    def test_a_released_claim_places_a_synchronized_pull_request_as_synchronize_again(self):
+        old = "0" * 40
+        previous = {"head": old, "base": old, "merge": old, "commits": "trusted"}
+        self.assertEqual(self._release_and_poll_again(previous), ("synchronize", "synchronize"))
+        self.assertEqual(self.runs(), 2)
+
+    def test_state_without_a_saved_action_still_recovers_an_opened_run(self):
+        # The first guess is synchronize; the worker holds the run as opened.
+        self.assertEqual(self._release_and_poll_again(None, legacy=True), ("opened", "opened"))
+        self.assertEqual(self.runs(), 2)
+
+    def test_state_without_a_saved_action_still_recovers_a_synchronize_run(self):
+        old = "0" * 40
+        previous = {"head": old, "base": old, "merge": old, "commits": "trusted"}
+        actions = self._release_and_poll_again(previous, legacy=True)
+        self.assertEqual(actions, ("synchronize", "synchronize"))
+        self.assertEqual(self.runs(), 2)
+
+    def test_a_push_after_the_release_is_a_synchronize_not_the_released_action(self):
+        self.assertEqual(self._release_and_poll_again(None, push=True), ("opened", "synchronize"))
 
     def test_a_feature_file_does_not_warn_when_the_workflow_flag_is_set(self):
         tip, head = self._merged_head(9)
