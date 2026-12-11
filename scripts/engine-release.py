@@ -282,6 +282,7 @@ def main(argv=None):
     activate_command.add_argument("--root", type=Path, required=True)
     inspect_command = commands.add_parser("inspect")
     inspect_command.add_argument("--inventory", type=Path, required=True)
+    inspect_command.add_argument("--format", choices=("json", "table"), default="json")
     rollout_command = commands.add_parser(
         "rollout", help="install a release bundle and activate a cohort after a canary gate"
     )
@@ -312,11 +313,24 @@ def main(argv=None):
             activate(args.root, args.commit)
         elif args.command == "inspect":
             sys.path.insert(0, str(ROOT / "src"))
-            from execution_core.engine_fleet import inspect_fleet
+            from execution_core.engine_fleet import (
+                format_inspection_table,
+                inspect_fleet,
+                inspection_exit_code,
+                stable_releases,
+            )
 
-            report = inspect_fleet(args.inventory)
-            print(json.dumps(report, sort_keys=True, separators=(",", ":")))
-            return 1 if any(unit["status"] != "ok" for unit in report) else 0
+            from execution_core.engine_fleet import _load_inventory
+
+            _cohorts, units = _load_inventory(args.inventory)
+            repositories = sorted({unit["repository"] for unit in units if "repository" in unit})
+            releases = {repo: stable_releases(repo) for repo in repositories}
+            report = inspect_fleet(args.inventory, releases_by_repository=releases)
+            if args.format == "table":
+                print(format_inspection_table(report))
+            else:
+                print(json.dumps(report, sort_keys=True, separators=(",", ":")))
+            return inspection_exit_code(report)
         elif args.command == "rollout":
             sys.path.insert(0, str(ROOT / "src"))
             from execution_core.engine_fleet import _load_inventory

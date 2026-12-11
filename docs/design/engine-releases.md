@@ -80,3 +80,15 @@ against a Docker-backed worker, a pre-d8 state copy, and a local GitHub API
 fixture. It checks terminal success and exit code, verified snapshot digest,
 final success status, and an idempotent clean second poll; it does not contact
 live hosts.
+
+Fleet inspection can include a `repository` (`owner/name`) on each unit. When
+present, `inspect` reads that repository's public GitHub Releases API and adds
+the running package version, latest release, release-count lag, and release
+status. It prefers the newest non-draft stable release by semver tag; when a
+repository has only prereleases it uses the newest published prerelease and
+labels it `latest published`. More than one release behind is a warning. The
+JSON report is the machine interface; `--format table` renders the same rows
+for operators. If no releases are available for a tracked repository, the
+status is `unknown`; units without a repository are `not_tracked` and do not
+fail the health exit code. This does not add a separate fleet dashboard
+contract.

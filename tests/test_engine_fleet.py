@@ -1,12 +1,20 @@
 # SPDX-License-Identifier: MIT
 
+import io
 import json
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 from types import SimpleNamespace
 
-from execution_core.engine_fleet import inspect_fleet
+from execution_core.engine_fleet import (
+    _release_drift,
+    format_inspection_table,
+    inspect_fleet,
+    inspection_exit_code,
+    stable_releases,
+)
 
 
 class EngineFleetTests(unittest.TestCase):
@@ -85,6 +93,121 @@ class EngineFleetTests(unittest.TestCase):
         self.inventory_path.write_text(json.dumps(self.inventory), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "SSH destination"):
             inspect_fleet(self.inventory_path)
+
+    def test_inventory_rejects_invalid_repository(self):
+        self.inventory["units"][0]["repository"] = "owner/name/extra"
+        self.inventory_path.write_text(json.dumps(self.inventory), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "repository is invalid"):
+            inspect_fleet(self.inventory_path)
+
+    def test_unit_without_repository_is_healthy_and_not_release_tracked(self):
+        def ssh(*args, **kwargs):
+            return SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps(
+                    {"result": {"engine_release": self.expected, "capabilities": []}}
+                ),
+            )
+
+        report = inspect_fleet(self.inventory_path, ssh=ssh)
+        self.assertEqual("ok", report[0]["status"])
+        self.assertEqual("not_tracked", report[0]["release_status"])
+        self.assertIsNone(report[0]["release_lag"])
+        self.assertEqual(0, inspection_exit_code(report))
+
+    def test_repository_with_unavailable_release_data_is_unknown_and_fails(self):
+        self.inventory["units"][0]["repository"] = "owner/repo"
+        self.inventory_path.write_text(json.dumps(self.inventory), encoding="utf-8")
+
+        def ssh(*args, **kwargs):
+            return SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps(
+                    {"result": {"engine_release": self.expected, "capabilities": []}}
+                ),
+            )
+
+        report = inspect_fleet(
+            self.inventory_path,
+            ssh=ssh,
+            releases_by_repository={"owner/repo": None},
+        )
+        self.assertEqual("unknown", report[0]["release_status"])
+        self.assertEqual(1, inspection_exit_code(report))
+
+    def test_stable_release_network_failure_returns_unknown(self):
+        self.inventory["units"][0]["repository"] = "owner/repo"
+        self.inventory_path.write_text(json.dumps(self.inventory), encoding="utf-8")
+
+        def fail(*args, **kwargs):
+            raise urllib.error.URLError("offline")
+
+        releases = stable_releases("owner/repo", opener=fail)
+        self.assertIsNone(releases)
+        report = inspect_fleet(
+            self.inventory_path,
+            ssh=lambda *args, **kwargs: SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps(
+                    {"result": {"engine_release": self.expected, "capabilities": []}}
+                ),
+            ),
+            releases_by_repository={"owner/repo": releases},
+        )
+        self.assertEqual("unknown", report[0]["release_status"])
+
+    def test_inspect_uses_repository_release_data_and_renders_table(self):
+        self.inventory["units"][0]["repository"] = "owner/repo"
+        self.inventory_path.write_text(json.dumps(self.inventory), encoding="utf-8")
+
+        report = inspect_fleet(
+            self.inventory_path,
+            ssh=lambda *args, **kwargs: SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps(
+                    {"result": {"engine_release": self.expected, "capabilities": []}}
+                ),
+            ),
+            releases_by_repository={
+                "owner/repo": {"versions": ["0.1.21", "0.1.20"], "kind": "stable"}
+            },
+        )
+        self.assertEqual("0.1.21", report[0]["latest_release_version"])
+        self.assertEqual(2, report[0]["release_lag"])
+        self.assertEqual("warning", report[0]["release_status"])
+        self.assertEqual(
+            "REPOSITORY                 RUNNING  LATEST RELEASE  LAG  STATUS\n"
+            "owner/repo                  0.1.19   0.1.21         2    warning (stable)",
+            format_inspection_table(report),
+        )
+        self.assertEqual(1, inspection_exit_code(report))
+
+    def test_prereleases_are_used_when_no_stable_release_exists(self):
+        payload = [
+            {"tag_name": "v0.1.24", "draft": False, "prerelease": True},
+            {"tag_name": "v0.1.23", "draft": False, "prerelease": True},
+            {"tag_name": "v0.1.30", "draft": True, "prerelease": False},
+        ]
+        releases = stable_releases(
+            "owner/repo",
+            opener=lambda *_args, **_kwargs: io.BytesIO(json.dumps(payload).encode()),
+        )
+        self.assertEqual(
+            releases,
+            {"versions": ["0.1.24", "0.1.23"], "kind": "latest published"},
+        )
+        self.assertEqual(_release_drift("0.1.22", releases), ("0.1.24", 2, "warning"))
+
+    def test_stable_releases_take_precedence_over_newer_prereleases(self):
+        payload = [
+            {"tag_name": "v0.2.0", "draft": False, "prerelease": True},
+            {"tag_name": "v0.1.9", "draft": False, "prerelease": False},
+        ]
+        releases = stable_releases(
+            "owner/repo",
+            opener=lambda *_args, **_kwargs: io.BytesIO(json.dumps(payload).encode()),
+        )
+        self.assertEqual(releases, {"versions": ["0.1.9"], "kind": "stable"})
 
 
 if __name__ == "__main__":
