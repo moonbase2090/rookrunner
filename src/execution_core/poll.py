@@ -317,6 +317,22 @@ def resubmit_after_setup_refusal(caller, params, submitted):
     return caller("run.submit", {**params, "submission_key": retry})
 
 
+def _pull_activity(seen):
+    """The activity a pull request's event carries.
+
+    ``opened`` the first time the pull request is seen, ``synchronize`` when a
+    saved record exists. A record trimmed to its action (a released claim)
+    keeps what the first submission sent, so a re-place sends the same event.
+    """
+
+    if not isinstance(seen, dict):
+        return "opened"
+    action = seen.get("action")
+    if "head" in seen or action not in ("opened", "synchronize"):
+        return "synchronize"
+    return action
+
+
 def submission_key(repository, event, sha, workflow, job, tick=None):
     """Key built from the repository, event, tested SHA, workflow, and job.
 
@@ -2615,7 +2631,7 @@ class Pass:
         repo = self._repository_body()
         if repo is None:
             return False
-        activity = "opened" if seen is None else "synchronize"
+        activity = _pull_activity(seen)
         pull_request = {
             "head": {
                 "sha": head_sha,
@@ -2659,6 +2675,7 @@ class Pass:
                 "base": base_sha,
                 "merge": merge,
                 "commits": verdict,
+                "action": activity,
             }
             self._checkpoint()
         if not self._signoff(number, head_sha, base_sha, item):
@@ -3970,7 +3987,11 @@ class Pass:
                 for key, seen in pulls.items()
                 if isinstance(seen, dict) and seen.get("merge") == tested
             ]:
-                del pulls[number]
+                # Keep the action the first submission used. The worker may hold
+                # a run under the same key, and a different action in the event
+                # makes the submit a conflict that aborts the pass.
+                saved = pulls[number].get("action")
+                pulls[number] = {"action": saved if saved == "opened" else "synchronize"}
         tips = self.state.get("tips")
         if isinstance(tips, dict):
             for ref in [ref for ref, sha in tips.items() if sha == tested]:

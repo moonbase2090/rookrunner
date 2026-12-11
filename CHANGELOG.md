@@ -7,6 +7,12 @@ This file does not reconstruct earlier milestones.
 
 ## [Unreleased]
 
+- A pull request's poll record now keeps the action (`opened` or `synchronize`)
+  its first submission sent. When a claim that never got a run id is released
+  as stale, the pull request is walked again with the same action. Before, the
+  release dropped the record, so the new event said `opened` where the run the
+  worker already held said `synchronize`. The submit failed with
+  IDEMPOTENCY_CONFLICT and aborted every poll pass until the state was edited.
 - `scripts/check-tmp-space.py` fails (exit 1) when the file system holding a
   worker host's `/tmp` is at or above a limit of space or inodes (80 percent by
   default) and lists the largest top-level entries. `deploy/` has example

@@ -434,10 +434,46 @@ class StaleClaimTests(unittest.TestCase):
             passed.state["tips"] = {"refs/heads/x": merge, "refs/heads/y": other}
             with contextlib.redirect_stderr(io.StringIO()):
                 passed._release_stale_claims()
-            self.assertEqual(list(passed.state["pulls"]), ["8"])
+            # The pull request is walked again (no head or base to match), and
+            # its record keeps only the action its first submission used.
+            self.assertEqual(
+                passed.state["pulls"],
+                {"7": {"action": "synchronize"}, "8": {"head": "h", "base": "b", "merge": other}},
+            )
             self.assertEqual(passed.state["tips"], {"refs/heads/y": other})
             saved = json.loads((Path(directory) / "poll.json").read_text())
-            self.assertEqual(list(saved["pulls"]), ["8"])
+            self.assertEqual(saved["pulls"]["7"], {"action": "synchronize"})
+
+    def test_a_released_claim_keeps_the_action_its_first_submission_sent(self):
+        now = datetime(2026, 11, 28, 12, 0, tzinfo=UTC)
+        old = (now - timedelta(seconds=poll_module.CLAIM_STALE_SECONDS)).isoformat()
+        opened, pushed, legacy = "1" * 40, "2" * 40, "3" * 40
+        entries = [
+            self._claim(letter, claimed_at=old, tested_commit=commit)
+            for letter, commit in (("a", opened), ("b", pushed), ("c", legacy))
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            passed = self._pass(directory, entries, now)
+            passed.state["pulls"] = {
+                "7": {"head": "h", "base": "b", "merge": opened, "action": "opened"},
+                "8": {"head": "h", "base": "b", "merge": pushed, "action": "synchronize"},
+                "9": {"head": "h", "base": "b", "merge": legacy},
+            }
+            with contextlib.redirect_stderr(io.StringIO()):
+                passed._release_stale_claims()
+            self.assertEqual(
+                {
+                    number: poll_module._pull_activity(seen)
+                    for number, seen in passed.state["pulls"].items()
+                },
+                {"7": "opened", "8": "synchronize", "9": "synchronize"},
+            )
+
+    def test_a_pull_request_activity_is_opened_only_when_it_was_never_seen(self):
+        self.assertEqual(poll_module._pull_activity(None), "opened")
+        # A later push to a pull request first seen as opened is a synchronize.
+        saved = {"head": "h", "base": "b", "merge": "m", "action": "opened"}
+        self.assertEqual(poll_module._pull_activity(saved), "synchronize")
 
     def test_a_young_claim_keeps_its_pull_request_and_tip(self):
         now = datetime(2026, 11, 28, 12, 0, tzinfo=UTC)
@@ -851,6 +887,8 @@ class PollTests(unittest.TestCase):
         self.assertEqual(len(pull), 1)
         self.assertEqual(self.runs(), 2)
         self.assertEqual(self.submits[0]["activity_type"], "opened")
+        saved = json.loads((self.state / "poll.json").read_text())
+        self.assertEqual(saved["pulls"]["7"]["action"], "opened")
         posted = json.loads(self.posts()[0]["body"])
         self.assertEqual(posted["state"], "pending")
         self.assertTrue(self.posts()[0]["path"].endswith("/" + head))
