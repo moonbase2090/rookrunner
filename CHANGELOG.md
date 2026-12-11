@@ -7,6 +7,10 @@ This file does not reconstruct earlier milestones.
 
 ## [Unreleased]
 
+- `deploy/mac-tart-runner` runs macOS CI jobs on a Mac, one job per fresh
+  Tart VM that is deleted when the job ends. It uses single-use runners scoped
+  to one repository, keeps a VM slot free for other work, and sends jobs back
+  to GitHub-hosted runners while it is stopped.
 - The poll state file shrinks in two steps when a save would pass its size
   limit. After dropping the completed record of a commit nothing names, it
   keeps only the records of commits a later pass can still need: the head, base
