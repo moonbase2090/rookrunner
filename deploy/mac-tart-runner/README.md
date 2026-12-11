@@ -52,7 +52,11 @@ runs-on: ${{ matrix.os == 'macos-latest' && vars.MAC_CI_RUNNER == 'tart' && (git
 ```
 
 The job name stays the same, so status checks keep their names. Pull
-requests from forks always use GitHub-hosted runners.
+requests from forks use GitHub-hosted runners. The workflow guard is not
+what keeps them off the Mac, because a fork's pull request runs the fork's own
+workflow file. The poller does: it ignores every run whose head repository is
+not the repository it serves, and does not start a VM or move a hosted job for
+it.
 
 The poller sets the repository variable `MAC_CI_RUNNER` to `tart` when it
 starts and to `hosted` when it stops cleanly, so new runs go back to

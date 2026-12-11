@@ -7,6 +7,9 @@ This file does not reconstruct earlier milestones.
 
 ## [Unreleased]
 
+- The Mac CI poller ignores runs whose head repository is not the repository
+  it serves, so a pull request from a fork can never get a VM or be moved to
+  the Mac, even if it edits the workflow file.
 - The Mac CI poller serves several repositories, in the order of
   `MAC_CI_REPOS`. A macOS job that has waited 5 minutes for a GitHub-hosted
   runner is moved to the Mac, even while the Mac is busy, and queues behind
