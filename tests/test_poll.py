@@ -447,6 +447,17 @@ class UnneededWaitTests(unittest.TestCase):
                 self._reasons(passed), [("waiting_superseded", "a"), ("waiting_superseded", "c")]
             )
 
+    def test_waiting_pushes_of_one_branch_all_stay_because_each_commit_wants_a_result(self):
+        entries = [
+            self._wait("a", "refs/heads/main", "1", "2026-11-28T10:00:00+00:00"),
+            self._wait("b", "refs/heads/main", "2", "2026-11-28T11:00:00+00:00"),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            passed = self._pass(directory, entries)
+            passed._drop_unneeded_waits(listed_refs={"refs/heads/main"})
+            self.assertEqual(self._names(passed), ["a", "b"])
+            self.assertEqual(passed.result["skipped"], [])
+
     def test_an_entry_that_is_not_waiting_is_never_dropped(self):
         entries = [
             self._wait("a", "refs/pull/5/merge", "1", "x", state="claimed", run_id="r1"),

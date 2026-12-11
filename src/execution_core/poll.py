@@ -3073,8 +3073,9 @@ class Pass:
         Nothing was placed or posted for a waiting job, so dropping it leaves
         no run and no status behind. It is dropped when its pull request is
         not in this pass's complete open list, when its branch is not in the
-        complete branch list, or when a newer waiting job for the same context
-        and ref tests another commit. Each drop is a skip with its reason.
+        complete branch list, or, for a pull request, when a newer waiting job for
+        the same context and ref tests another head. Each drop is a skip with
+        its reason.
         """
 
         newest = {}
@@ -3102,7 +3103,9 @@ class Pass:
                 and ref not in listed_refs
             ):
                 reason = "waiting_branch_deleted"
-            else:
+            elif number is not None:
+                # Only a pull request head is superseded by a newer one. Each
+                # pushed commit of a branch still wants its own result.
                 _since, tested = newest[(entry.get("context"), ref)]
                 if tested != entry.get("tested_commit"):
                     reason = "waiting_superseded"
