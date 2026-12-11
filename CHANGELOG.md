@@ -7,6 +7,11 @@ This file does not reconstruct earlier milestones.
 
 ## [Unreleased]
 
+- The Mac CI poller serves several repositories, in the order of
+  `MAC_CI_REPOS`. A macOS job that has waited 5 minutes for a GitHub-hosted
+  runner is moved to the Mac, even while the Mac is busy, and queues behind
+  the running VM. The busy-to-hosted fallback is off unless
+  `MAC_CI_BUSY_FALLBACK=1`; GitHub-hosted is used when the Mac is offline.
 - `deploy/mac-tart-runner` runs macOS CI jobs on a Mac, one job per fresh
   Tart VM that is deleted when the job ends. It uses single-use runners scoped
   to one repository, keeps a VM slot free for other work, and sends jobs back

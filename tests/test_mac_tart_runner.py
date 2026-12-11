@@ -258,5 +258,100 @@ class FallbackFlowTests(unittest.TestCase):
         self.assertNotIn(5, poller.fallback_sent)
 
 
+class PullDecisionTests(unittest.TestCase):
+    decide = staticmethod(M["pull_decision"])
+
+    def jobs(self, labels=("macos-latest",), other="completed", mine="queued"):
+        return [
+            {"id": 1, "status": mine, "labels": list(labels)},
+            {"id": 2, "status": other, "labels": ["ubuntu-latest"]},
+        ]
+
+    def test_waited_five_minutes_with_fresh_heartbeat_moves(self):
+        self.assertTrue(self.decide(self.jobs(), 1, 300, False, "tart", 30))
+
+    def test_a_busy_mac_does_not_stop_the_move(self):
+        # Nothing about the Mac's VMs is an input: the job queues behind them.
+        self.assertTrue(self.decide(self.jobs(), 1, 1200, False, "tart", 30))
+
+    def test_under_five_minutes_waits(self):
+        self.assertFalse(self.decide(self.jobs(), 1, 299, False, "tart", 30))
+
+    def test_mac_not_taking_jobs_is_left_alone(self):
+        self.assertFalse(self.decide(self.jobs(), 1, 900, False, "hosted", 30))
+        self.assertFalse(self.decide(self.jobs(), 1, 900, False, "", 30))
+
+    def test_stale_or_missing_heartbeat_is_left_alone(self):
+        self.assertFalse(self.decide(self.jobs(), 1, 900, False, "tart", 361))
+        self.assertFalse(self.decide(self.jobs(), 1, 900, False, "tart", None))
+
+    def test_already_moved_job_is_not_moved_again(self):
+        self.assertFalse(self.decide(self.jobs(), 1, 900, True, "tart", 30))
+
+    def test_run_with_a_running_job_is_left_alone(self):
+        self.assertFalse(self.decide(self.jobs(other="in_progress"), 1, 900, False, "tart", 30))
+
+    def test_only_hosted_macos_jobs_are_moved(self):
+        self.assertFalse(
+            self.decide(
+                self.jobs(labels=("self-hosted", "moonbase-mac-tart")), 1, 900, False, "tart", 30
+            )
+        )
+        self.assertFalse(
+            self.decide(self.jobs(labels=("windows-latest",)), 1, 900, False, "tart", 30)
+        )
+
+    def test_job_that_started_meanwhile_is_left_alone(self):
+        self.assertFalse(self.decide(self.jobs(mine="in_progress"), 1, 900, False, "tart", 30))
+
+
+class PullFlowTests(unittest.TestCase):
+    def setUp(self):
+        self.poller = Poller("unused-runner.tar.gz")
+        self.poller.last_beat = 990.0
+        self.poller.scanner.queued_hosted = lambda repo: [(5, "1970-01-01T00:00:00Z", 11)]
+        self.commands = []
+
+    def fake_gh(self, path, method="GET", fields=None):
+        if path == "repos/o/r/actions/runs/11/jobs?filter=latest&per_page=100":
+            return {"jobs": [{"id": 5, "status": "queued", "labels": ["macos-latest"]}]}
+        if path == "repos/o/r/actions/runs/11":
+            return {"status": "completed"}
+        raise AssertionError(f"unexpected GitHub request: {method} {path}")
+
+    def run_pull(self, mode="tart", rerun_rc=0):
+        def fake_run(cmd, **_kwargs):
+            self.commands.append(cmd)
+            if cmd[:3] == ["gh", "variable", "get"]:
+                return subprocess.CompletedProcess(cmd, 0, mode + "\n", "")
+            rc = rerun_rc if cmd[:4] == ["gh", "api", "-X", "POST"] else 0
+            return subprocess.CompletedProcess(cmd, rc, "", "rerun failed" if rc else "")
+
+        namespace = Poller.pull_from_hosted.__globals__
+        with (
+            patch.dict(namespace, {"gh_json": self.fake_gh, "run": fake_run}),
+            patch.object(M["time"], "time", return_value=1000.0),
+            patch.object(M["time"], "sleep"),
+        ):
+            self.poller.pull_from_hosted("o/r")
+
+    def test_cancels_then_reruns_the_whole_run_even_with_ci_vms_active(self):
+        self.poller.active = {"ci-mac-x": {"repo": "o/r", "busy": True}}
+        self.run_pull()
+        self.assertIn(["gh", "run", "cancel", "11", "--repo", "o/r"], self.commands)
+        self.assertIn(["gh", "api", "-X", "POST", "repos/o/r/actions/runs/11/rerun"], self.commands)
+        self.assertIn(5, self.poller.pulled)
+
+    def test_mac_not_taking_jobs_changes_nothing(self):
+        self.run_pull(mode="hosted")
+        self.assertFalse(any(c[:2] == ["gh", "run"] for c in self.commands))
+        self.assertNotIn(5, self.poller.pulled)
+
+    def test_stale_heartbeat_changes_nothing(self):
+        self.poller.last_beat = 0.0
+        self.run_pull()
+        self.assertFalse(any(c[:2] == ["gh", "run"] for c in self.commands))
+
+
 if __name__ == "__main__":
     unittest.main()
