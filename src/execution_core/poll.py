@@ -4426,15 +4426,44 @@ def _load_state(path, repository):
 _COMMIT = re.compile(r"[0-9a-f]{40}")
 
 
+def _anchored_commits(payload):
+    """Commits whose completed record a later pass can still need.
+
+    A pull request head and merge commit are looked at again on every pass and
+    a failed job there can be retried. So is the tip of the default branch, and
+    so is any commit of a submission that is not retired yet. A commit that only
+    a branch tip, a trust status or a refusal still names is not looked at
+    again: the pass that saw it is done and its tip is saved as seen.
+    """
+
+    anchored = set()
+    pulls = payload.get("pulls")
+    if isinstance(pulls, dict):
+        for seen in pulls.values():
+            if isinstance(seen, dict):
+                for name in ("head", "base", "merge"):
+                    anchored.update(_COMMIT.findall(str(seen.get(name))))
+    tips = payload.get("tips")
+    branch = payload.get("default_branch")
+    if isinstance(tips, dict) and isinstance(branch, str):
+        anchored.update(_COMMIT.findall(str(tips.get("refs/heads/" + branch))))
+    submissions = payload.get("submissions")
+    if isinstance(submissions, list):
+        anchored.update(_COMMIT.findall(canonical(submissions)))
+    return anchored
+
+
 def _fit_state(payload):
     """Encode the state so that _load_state can read it back.
 
     The state is only read back up to _MAX_BODY bytes. A state written over
-    that size fails every later pass, so shrink it first. The only thing
-    dropped is the completed record of a commit that no open pull request, tip,
-    submission, refusal or status still names; nothing polls such a commit
-    again. If that is not enough, raise before writing so the last readable
-    state stays in place.
+    that size fails every later pass, so shrink it first, in two steps and only
+    as far as needed. First drop the completed record of a commit that nothing
+    in the state names. If that is not enough, keep only the completed records
+    of commits a later pass can still need (see ``_anchored_commits``); branch
+    tips and statuses naming a commit no longer keep its record, which is most
+    of a busy repository's file. If that is not enough, raise before writing
+    so the last readable state stays in place.
     """
 
     blob = (canonical(payload) + "\n").encode()
@@ -4446,18 +4475,29 @@ def _fit_state(payload):
         for name, value in payload.items():
             if name != "completed":
                 live.update(_COMMIT.findall(canonical(value)))
-        # In place: the running pass holds this same dict.
-        for key in [
-            key
-            for key, meta in completed.items()
-            if not isinstance(meta, dict)
-            or (meta.get("status_sha") not in live and meta.get("tested_commit") not in live)
-        ]:
-            del completed[key]
+        _drop_completed(completed, live)
         blob = (canonical(payload) + "\n").encode()
+        if len(blob) > _MAX_BODY:
+            _drop_completed(completed, _anchored_commits(payload))
+            blob = (canonical(payload) + "\n").encode()
     if len(blob) > _MAX_BODY:
         raise PollError("STATE_INVALID", "poll state is over the size limit")
     return blob
+
+
+def _drop_completed(completed, keep):
+    """Drop, in place, the completed records whose commits are not in ``keep``.
+
+    In place because the running pass holds this same dict.
+    """
+
+    for key in [
+        key
+        for key, meta in completed.items()
+        if not isinstance(meta, dict)
+        or (meta.get("status_sha") not in keep and meta.get("tested_commit") not in keep)
+    ]:
+        del completed[key]
 
 
 def _save_state(path, payload):

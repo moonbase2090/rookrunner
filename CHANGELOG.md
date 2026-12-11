@@ -7,6 +7,14 @@ This file does not reconstruct earlier milestones.
 
 ## [Unreleased]
 
+- The poll state file shrinks in two steps when a save would pass its size
+  limit. After dropping the completed record of a commit nothing names, it
+  keeps only the records of commits a later pass can still need: the head, base
+  and merge commit of an open pull request, the tip of the default branch, and
+  any commit of a submission that is not retired. A stale branch tip, a trust
+  status or a refusal no longer keeps a record alive, which was most of a busy
+  repository's file. A state that fits is written whole, and one that still
+  cannot fit fails before writing, as before.
 - A pull request's poll record now keeps the action (`opened` or `synchronize`)
   its first submission sent. When a claim that never got a run id is released
   as stale, the pull request is walked again with the same action for the same
