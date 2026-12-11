@@ -9,6 +9,9 @@ M = runpy.run_path(str(ROOT / "deploy/mac-tart-runner/mac-tart-runner.py"))
 plan = M["plan_launches"]
 count_macos = M["count_macos"]
 is_ci_vm = M["is_ci_vm"]
+JobScanner = M["JobScanner"]
+LABEL = M["LABEL"]
+queued_without_waiters = M["queued_without_waiters"]
 
 
 class PlanTests(unittest.TestCase):
@@ -39,6 +42,30 @@ class PlanTests(unittest.TestCase):
         self.assertIn("disk", why)
 
 
+class QueuedJobTests(unittest.TestCase):
+    def test_no_waiting_vm_leaves_every_queued_job_for_a_runner(self):
+        self.assertEqual(queued_without_waiters([11, 12, 13], [], "owner/repo"), [11, 12, 13])
+
+    def test_one_waiting_vm_covers_one_queued_job(self):
+        waiting = [{"repo": "owner/repo", "busy": False}]
+        self.assertEqual(queued_without_waiters([11, 12, 13], waiting, "owner/repo"), [12, 13])
+
+    def test_more_waiting_vms_than_jobs_leaves_no_uncovered_job(self):
+        waiting = [{"repo": "owner/repo", "busy": False} for _ in range(3)]
+        self.assertEqual(queued_without_waiters([11, 12], waiting, "owner/repo"), [])
+
+    def test_busy_vm_does_not_cover_a_queued_job(self):
+        busy = [{"repo": "owner/repo", "busy": True}]
+        self.assertEqual(queued_without_waiters([11, 12], busy, "owner/repo"), [11, 12])
+
+
+class SpdxTests(unittest.TestCase):
+    def test_runner_script_has_the_mit_spdx_header(self):
+        lines = (ROOT / "deploy/mac-tart-runner/mac-tart-runner.py").read_text().splitlines()
+        header = lines[1] if lines and lines[0].startswith("#!") else lines[0]
+        self.assertEqual(header, "# SPDX-License-Identifier: MIT")
+
+
 class CountTests(unittest.TestCase):
     def test_linux_guests_do_not_count(self):
         vms = [
@@ -52,6 +79,56 @@ class CountTests(unittest.TestCase):
     def test_unknown_os_counts(self):
         vms = [{"Name": "a", "State": "running"}]
         self.assertEqual(count_macos(vms, lambda _n: "darwin"), 1)
+
+
+class FakeGh:
+    def __init__(self, runs, jobs):
+        self.runs, self.jobs, self.calls = runs, jobs, []
+
+    def __call__(self, path, method="GET", fields=None):
+        self.calls.append(path)
+        if "/jobs?" in path:
+            rid = int(path.split("/runs/")[1].split("/")[0])
+            return {"jobs": self.jobs[rid]}
+        status = path.split("status=")[1].split("&")[0]
+        return {"workflow_runs": self.runs.get(status, [])}
+
+
+def job(jid, status="queued", labels=None):
+    return {"id": jid, "status": status, "labels": labels if labels is not None else [LABEL]}
+
+
+class ScannerTests(unittest.TestCase):
+    def test_only_queued_jobs_with_the_label(self):
+        gh = FakeGh(
+            {"queued": [{"id": 7, "updated_at": "t1"}]},
+            {7: [job(1), job(2, "in_progress"), job(3, labels=["macos-latest"])]},
+        )
+        self.assertEqual(JobScanner(gh).queued("o/r"), [1])
+
+    def test_unchanged_run_is_not_read_again(self):
+        gh = FakeGh({"queued": [{"id": 7, "updated_at": "t1"}]}, {7: [job(1)]})
+        sc = JobScanner(gh)
+        sc.queued("o/r")
+        n = sum("/jobs?" in c for c in gh.calls)
+        self.assertEqual(sc.queued("o/r"), [1])
+        self.assertEqual(sum("/jobs?" in c for c in gh.calls), n)
+
+    def test_changed_run_is_read_again(self):
+        gh = FakeGh({"queued": [{"id": 7, "updated_at": "t1"}]}, {7: [job(1)]})
+        sc = JobScanner(gh)
+        sc.queued("o/r")
+        gh.runs["queued"] = [{"id": 7, "updated_at": "t2"}]
+        gh.jobs[7] = [job(1, "in_progress")]
+        self.assertEqual(sc.queued("o/r"), [])
+
+    def test_finished_runs_are_forgotten(self):
+        gh = FakeGh({"queued": [{"id": 7, "updated_at": "t1"}]}, {7: [job(1)]})
+        sc = JobScanner(gh)
+        sc.queued("o/r")
+        gh.runs["queued"] = []
+        self.assertEqual(sc.queued("o/r"), [])
+        self.assertEqual(sc.seen, {})
 
 
 class NameTests(unittest.TestCase):

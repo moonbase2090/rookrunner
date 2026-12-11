@@ -76,6 +76,14 @@ def plan_launches(queued, n_active, ci_max, macos_running, free_pct, min_free_pc
     return n, ""
 
 
+def queued_without_waiters(queued, active_vms, repo):
+    """Return queued job IDs not covered by idle VMs waiting for a job."""
+
+    waiting_vms = sum(1 for vm in active_vms if vm["repo"] == repo and not vm["busy"])
+    covered = min(max(0, waiting_vms), len(queued))
+    return queued[covered:]
+
+
 def count_macos(vms, os_of):
     """Running macOS guests. Linux guests do not count toward Apple's limit."""
     n = 0
@@ -149,13 +157,14 @@ def free_pct():
 class JobScanner:
     """Finds queued LABEL jobs. Reads a run's jobs only when the run changed."""
 
-    def __init__(self):
+    def __init__(self, gh=None):
+        self.gh = gh or gh_json
         self.seen = {}  # run id -> (updated_at, [queued job ids])
 
     def queued(self, repo):
         out, live = [], set()
         for status in ("queued", "in_progress"):
-            runs = gh_json(f"repos/{repo}/actions/runs?status={status}&per_page=100").get(
+            runs = self.gh(f"repos/{repo}/actions/runs?status={status}&per_page=100").get(
                 "workflow_runs", []
             )
             for wr in runs:
@@ -164,7 +173,7 @@ class JobScanner:
                 if cached and cached[0] == wr["updated_at"]:
                     out += cached[1]
                     continue
-                jobs = gh_json(
+                jobs = self.gh(
                     f"repos/{repo}/actions/runs/{wr['id']}/jobs?filter=latest&per_page=100"
                 ).get("jobs", [])
                 ids = [
@@ -216,6 +225,7 @@ class Poller:
         self.active = {}  # vm name -> {"repo", "busy": bool}
         self.stopping = threading.Event()
         self.scanner = JobScanner()
+        self.wait_reasons = {}
 
     def serve(self, repo, name):
         t0 = time.time()
@@ -366,16 +376,18 @@ class Poller:
         for repo in REPOS:
             queued = self.scanner.queued(repo)
             with self.lock:
-                # VMs that are not running a job yet will take a queued job.
-                waiting = sum(
-                    1 for a in self.active.values() if a["repo"] == repo and not a["busy"]
-                )
+                # Snapshot the busy flags so the pure allocation decision is stable.
+                active_vms = [dict(vm) for vm in self.active.values()]
                 n_active = len(self.active)
-            demand = queued[waiting:] if waiting < len(queued) else []
+            demand = queued_without_waiters(queued, active_vms, repo)
             mac = running_macos_vms() if demand else 0
             n, why = plan_launches(demand, n_active, CI_MAX, mac, free_pct(), MIN_FREE_PCT)
             if why:
-                log(f"{repo}: {len(demand)} job(s) waiting: {why}")
+                if self.wait_reasons.get(repo) != why:
+                    log(f"{repo}: {len(demand)} job(s) waiting: {why}")
+                self.wait_reasons[repo] = why
+            else:
+                self.wait_reasons.pop(repo, None)
             for _ in range(n):
                 name = f"{PREFIX}{time.strftime('%Y%m%d%H%M%S')}-{len(self.active)}{int(time.time()) % 1000}"
                 with self.lock:
