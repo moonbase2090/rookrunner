@@ -64,6 +64,28 @@ verifies a packaged manifest before opening state and refuses startup if the
 manifest or installed source does not match. An unpackaged development
 checkout has no manifest and remains usable.
 
+## Scratch space on a worker host
+
+On the current worker hosts `/tmp` is a `tmpfs` with a fixed size and a fixed
+inode count, shared by the engine, every running job and anyone logged in. When
+it runs out, job setup fails with the generic setup error, whoever filled it.
+Do not run proof builds, test runs or checkouts that need scratch space in it.
+
+Use a directory on the host's disk instead, one per run, and remove it when the
+run ends:
+
+```sh
+run=$(mktemp -d "$HOME/scratch/proof-XXXXXX")   # create ~/scratch once
+TMPDIR=$run CARGO_TARGET_DIR=$run/target <command>
+rm -rf "$run"
+```
+
+`TMPDIR` covers `mktemp`, Python's `tempfile` and most build tools. A tool that
+takes its own cache or output path, such as a compiler target directory or a
+test runner's base directory, needs that path set to the same run directory.
+The engine's own temporary files stay where they are. Check with
+`df /tmp` and `df -i /tmp` before and after a large run.
+
 ## Roll out to a cohort
 
 Keep a credential-free JSON fleet inventory on the operator machine. The
