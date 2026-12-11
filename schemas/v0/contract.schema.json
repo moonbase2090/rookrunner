@@ -1537,6 +1537,9 @@
         "storage": {
           "$ref": "#/$defs/StorageReport"
         },
+        "log_archive": {
+          "$ref": "#/$defs/LogArchiveReport"
+        },
         "privileges": {
           "type": "array",
           "items": {
@@ -3177,6 +3180,85 @@
         },
         {
           "$ref": "#/$defs/ErrorResponse"
+        }
+      ]
+    },
+    "LogArchiveReport": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "state": {
+              "const": "unconfigured"
+            }
+          },
+          "required": [
+            "state"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "state": {
+              "const": "configured"
+            },
+            "endpoint": {
+              "type": "string",
+              "pattern": "^https?://[^/?#@]+$"
+            },
+            "bucket": {
+              "type": "string",
+              "minLength": 3,
+              "maxLength": 63
+            },
+            "region": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 32
+            },
+            "prefix": {
+              "type": "string"
+            },
+            "read_credentials": {
+              "enum": [
+                "separate",
+                "same_as_write"
+              ]
+            },
+            "pending": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "archived": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "retrying": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "last_error": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "maxLength": 512
+            }
+          },
+          "required": [
+            "state",
+            "endpoint",
+            "bucket",
+            "region",
+            "prefix",
+            "read_credentials",
+            "pending",
+            "archived",
+            "retrying",
+            "last_error"
+          ],
+          "additionalProperties": false
         }
       ]
     }

@@ -82,7 +82,7 @@ import tempfile
 import threading
 import uuid
 from datetime import datetime, UTC
-from time import monotonic
+from time import monotonic, time as wall_clock
 
 from . import __version__
 from .actions import (
@@ -94,6 +94,7 @@ from .actions import (
 )
 from .artifacts import ArtifactError, file_identity, named_manifest, read_bytes
 from .upload import load_uploads
+from .log_archive import ArchiveError, LogArchive, archivable_run_id, journal_window
 from .attempt import AttemptError, materialize_attempt
 from . import cpu_budget
 from .concurrency import MAX_PENDING, decide, eligible_runs, group_keys, resolve_groups
@@ -421,6 +422,13 @@ def _group_rows(records):
     return rows, ungrouped
 
 
+# Off-host run copies: an idle uploader looks again every minute; a failed
+# upload retries after 30 s, doubling to at most an hour.
+ARCHIVE_IDLE_SECONDS = 60
+ARCHIVE_RETRY_SECONDS = 30
+ARCHIVE_RETRY_MAX_SECONDS = 3600
+
+
 def cursor(kind, identity, offset):
     return base64.urlsafe_b64encode(canonical([kind, identity, offset]).encode()).decode()
 
@@ -639,6 +647,7 @@ class Worker:
         package_cache_max_bytes=None,
         compiler_cache=True,
         compiler_cache_binary=None,
+        log_archive=None,
     ):
         if type(cap) is not int or cap < 1:
             raise ValueError("worker cap must be a positive integer")
@@ -757,6 +766,11 @@ class Worker:
         self.unresolved = {}
         self.retained = {}
         self._pending_concurrency_cancels = []
+        # Off-host copies of finished runs. None keeps today's behavior: nothing leaves the host.
+        self.archive = None if log_archive is None else LogArchive(log_archive)
+        self.archive_wake = threading.Event()
+        self.archive_thread = None
+        self.archive_last_error = None
         self.socket_path = self.state / "worker.sock"
         self.state_usage = None
         self.engine_manifest = None
@@ -889,6 +903,14 @@ class Worker:
                     reason TEXT NOT NULL,
                     PRIMARY KEY (run_id, context, sha)
                 );
+                CREATE TABLE IF NOT EXISTS log_archive (
+                    run_id TEXT PRIMARY KEY,
+                    state TEXT NOT NULL,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    generation INTEGER NOT NULL DEFAULT 0,
+                    next_at REAL NOT NULL DEFAULT 0,
+                    error TEXT
+                );
             """)
             columns = {row[1] for row in self.db.execute("PRAGMA table_info(artifacts)")}
             if "name" not in columns:
@@ -971,12 +993,21 @@ class Worker:
             )
             thread.start()
             self.heartbeat = thread
+            if self.archive is not None:
+                self.archive_thread = threading.Thread(
+                    target=self._archive_loop, name="worker-log-archive", daemon=True
+                )
+                self.archive_thread.start()
         except BaseException:
             self.close()
             raise
 
     def close(self):
         self.stop.set()
+        self.archive_wake.set()
+        if self.archive_thread is not None:
+            self.archive_thread.join()
+            self.archive_thread = None
         if self.heartbeat is not None:
             self.heartbeat.join()
             self.heartbeat = None
@@ -1000,6 +1031,102 @@ class Worker:
         if self.lock is not None:
             os.close(self.lock)
             self.lock = None
+
+    def _archive_loop(self):
+        """Upload owed run copies. A failed upload waits and retries; the run is untouched."""
+
+        while not self.stop.is_set():
+            self.archive_wake.wait(ARCHIVE_IDLE_SECONDS)
+            self.archive_wake.clear()
+            while not self.stop.is_set() and self._archive_next():
+                pass
+
+    def _archive_next(self):
+        """Upload one owed copy. Returns False when none is due."""
+
+        with self.guard:
+            row = self.db.execute(
+                "SELECT run_id, attempts, generation FROM log_archive "
+                "WHERE state='pending' AND next_at<=? "
+                "ORDER BY next_at, run_id LIMIT 1",
+                (wall_clock(),),
+            ).fetchone()
+            if row is None:
+                return False
+            run_id, attempts, generation = row
+            try:
+                record = self.get(run_id)
+            except Fault:
+                self.db.execute("DELETE FROM log_archive WHERE run_id=?", (run_id,))
+                self.db.commit()
+                return True
+            output = bytes(
+                self.db.execute("SELECT log FROM runs WHERE id=?", (run_id,)).fetchone()[0] or b""
+            )
+        worker_log, note = journal_window(
+            os.getpid(),
+            record.get("started_at") or record.get("created_at"),
+            record.get("finished_at"),
+        )
+        error = None
+        try:
+            self.archive.store_run(record, output, worker_log, note)
+        except ArchiveError as exc:
+            error = str(exc)[:512]
+        with self.guard, self.db:
+            current = self.db.execute(
+                "SELECT generation FROM log_archive WHERE run_id=? AND state='pending'", (run_id,)
+            ).fetchone()
+            if current is None or current[0] != generation:
+                # The run was saved again meanwhile: its copy is owed afresh.
+                return True
+            if error is None:
+                self.db.execute(
+                    "UPDATE log_archive SET state='archived', error=NULL WHERE run_id=?", (run_id,)
+                )
+            else:
+                delay = min(ARCHIVE_RETRY_MAX_SECONDS, ARCHIVE_RETRY_SECONDS * 2**attempts)
+                self.db.execute(
+                    "UPDATE log_archive SET attempts=?, next_at=?, error=? WHERE run_id=?",
+                    (attempts + 1, wall_clock() + delay, error, run_id),
+                )
+        self.archive_last_error = error
+        return error is None
+
+    def _archive_report(self):
+        if self.archive is None:
+            return {"state": "unconfigured"}
+        with self.guard:
+            counts = dict(
+                self.db.execute("SELECT state, count(*) FROM log_archive GROUP BY state").fetchall()
+            )
+            failing = self.db.execute(
+                "SELECT count(*) FROM log_archive WHERE state='pending' AND attempts>0"
+            ).fetchone()[0]
+        return {
+            "state": "configured",
+            **self.archive.config.public(),
+            "pending": counts.get("pending", 0),
+            "archived": counts.get("archived", 0),
+            "retrying": failing,
+            "last_error": self.archive_last_error,
+        }
+
+    def _archived(self, run_id, fault):
+        """The archived manifest for a run this state does not hold, or the original fault."""
+
+        if self.archive is None or not archivable_run_id(run_id):
+            raise fault
+        try:
+            manifest = self.archive.manifest(run_id)
+        except ArchiveError as exc:
+            raise Fault(
+                "RUN_NOT_FOUND",
+                f"run does not exist here; the log archive could not be read: {exc}",
+            ) from None
+        if manifest is None:
+            raise fault
+        return manifest
 
     def _heartbeat_loop(self):
         while not self.stop.wait(HEARTBEAT_SECONDS):
@@ -1238,6 +1365,17 @@ class Worker:
         self.db.execute(
             "UPDATE runs SET record=? WHERE id=?", (canonical(record), record["run_id"])
         )
+        if self.archive is not None and record.get("state") in TERMINAL:
+            # Queued in the same transaction as the terminal record, so a crash
+            # cannot finish a run without its copy being owed. A later save
+            # (cleanup confirmed after a lost run) uploads the copy again.
+            self.db.execute(
+                "INSERT INTO log_archive (run_id, state, next_at) VALUES (?, 'pending', 0) "
+                "ON CONFLICT(run_id) DO UPDATE SET state='pending', attempts=0, next_at=0, "
+                "generation=generation+1",
+                (record["run_id"],),
+            )
+            self.archive_wake.set()
 
     def get(self, run_id):
         if not utf8_string(run_id, 1, 128):
@@ -2700,6 +2838,27 @@ class Worker:
             held.append("job_privileges")
         return held
 
+    def _archived_logs(self, p, manifest):
+        run_id = manifest["record"]["run_id"]
+        limit = integer(p.get("limit", MAX_LOG_PAGE), 1, MAX_LOG_PAGE, "limit")
+        offset = offset_from(p["cursor"], "logs", run_id) if "cursor" in p else 0
+        size = manifest["output_bytes"]
+        if offset > size:
+            raise Fault("CURSOR_EXPIRED", "cursor exceeds available output")
+        data = b""
+        if offset < size:
+            end = min(size, offset + limit) - 1
+            try:
+                data = self.archive.get(self.archive.key(run_id, "output.log"), offset, end) or b""
+            except ArchiveError as exc:
+                raise Fault("RUN_NOT_FOUND", f"archived output could not be read: {exc}") from None
+            data = data[: end - offset + 1]
+        return {
+            "data_base64": base64.b64encode(data).decode(),
+            "next_cursor": cursor("logs", run_id, offset + len(data)),
+            "end_of_stream": offset + len(data) == size,
+        }
+
     def dispatch(self, method, p):
         if method == "worker.describe":
             fields(p)
@@ -2735,6 +2894,7 @@ class Worker:
                 },
                 "retention": "runs and submission keys retained indefinitely; terminal attempt directories removed",
                 "storage": self._storage_report(),
+                "log_archive": self._archive_report(),
                 "privileges": self.privileges(),
             }
             if self.node24 is not None:
@@ -2760,7 +2920,12 @@ class Worker:
             return result
         if method == "run.get":
             fields(p, ("run_id",))
-            return self.get(p["run_id"])
+            try:
+                return self.get(p["run_id"])
+            except Fault as fault:
+                if fault.kind != "RUN_NOT_FOUND":
+                    raise
+                return self._archived(p["run_id"], fault)["record"]
         if method == "run.cancel":
             fields(p, ("version", "run_id"))
             self.version(p)
@@ -2794,7 +2959,12 @@ class Worker:
             }
         if method == "run.logs":
             fields(p, ("run_id",), ("cursor", "limit"))
-            record = self.get(p["run_id"])
+            try:
+                record = self.get(p["run_id"])
+            except Fault as fault:
+                if fault.kind != "RUN_NOT_FOUND":
+                    raise
+                return self._archived_logs(p, self._archived(p["run_id"], fault))
             limit = integer(p.get("limit", MAX_LOG_PAGE), 1, MAX_LOG_PAGE, "limit")
             offset = offset_from(p["cursor"], "logs", record["run_id"]) if "cursor" in p else 0
             size = self.db.execute(
@@ -3707,6 +3877,7 @@ def serve(
     package_cache_max_bytes=None,
     compiler_cache=True,
     compiler_cache_binary=None,
+    log_archive=None,
 ):
     pin_docker_context(resolve_docker_context(docker_context))
     worker = Worker(
@@ -3735,6 +3906,7 @@ def serve(
         package_cache_max_bytes=package_cache_max_bytes,
         compiler_cache=compiler_cache,
         compiler_cache_binary=compiler_cache_binary,
+        log_archive=log_archive,
     )
     if worker.host_control_warning:
         print(  # noqa: T201  host-control warning on stderr

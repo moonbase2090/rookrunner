@@ -117,6 +117,7 @@ package cache | execution_core.package_cache:PackageCache
 compiler cache | execution_core.compiler_cache:CompilerCache
 mcp adapter | execution_core.mcp:serve_stdio
 terminal dashboard | execution_core.dashboard:serve_terminal
+off-host log archive | execution_core.log_archive:LogArchive
 status page | execution_core.status_page:serve
 source capture | execution_core.snapshot:SourceCapture
 snapshot verification | execution_core.verify:verify_snapshot
