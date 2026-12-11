@@ -1,0 +1,10 @@
+# Runs rookrunner-tmp-check.service every five minutes. See that file.
+[Unit]
+Description=Rookrunner temporary directory space check timer
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+
+[Install]
+WantedBy=timers.target

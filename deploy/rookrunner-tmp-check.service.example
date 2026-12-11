@@ -1,0 +1,12 @@
+# Example unit that fails when the worker host's /tmp is nearly full.
+# Copy it and the timer to ~/.config/systemd/user/ (or the system directory),
+# point ExecStart at a copy of scripts/check-tmp-space.py, then
+#   systemctl --user enable --now rookrunner-tmp-check.timer
+# A failed run shows in `systemctl --user --failed` and writes the largest
+# top-level entries to the journal. The script only reads.
+[Unit]
+Description=Rookrunner temporary directory space check
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/bin/check-tmp-space.py --path /tmp --blocks-percent 80 --inodes-percent 80
