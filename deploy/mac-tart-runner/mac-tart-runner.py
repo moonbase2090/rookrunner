@@ -581,7 +581,6 @@ class Poller:
                     run_jobs, job_id, waited, job_id in self.pulled, mode, beat_age
                 ):
                     continue
-                self.pulled.add(job_id)
                 c = run(["gh", "run", "cancel", str(run_id), "--repo", repo], timeout=60)
                 done = False
                 for i in range(45):
@@ -604,6 +603,7 @@ class Poller:
                 if r.returncode:
                     log(f"{repo}: rerun of {run_id} failed: {r.stderr.strip()[:200]}")
                 else:
+                    self.pulled.add(job_id)
                     log(
                         f"{repo}: job {job_id} waited {waited / 60:.0f} min for a hosted macOS runner; re-ran run {run_id} for the Mac"
                     )

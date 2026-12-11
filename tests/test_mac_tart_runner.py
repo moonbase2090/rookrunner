@@ -347,6 +347,12 @@ class PullFlowTests(unittest.TestCase):
         self.assertFalse(any(c[:2] == ["gh", "run"] for c in self.commands))
         self.assertNotIn(5, self.poller.pulled)
 
+    def test_failed_rerun_does_not_mark_job_as_moved(self):
+        self.run_pull(rerun_rc=1)
+        self.assertIn(["gh", "run", "cancel", "11", "--repo", "o/r"], self.commands)
+        self.assertIn(["gh", "api", "-X", "POST", "repos/o/r/actions/runs/11/rerun"], self.commands)
+        self.assertNotIn(5, self.poller.pulled)
+
     def test_stale_heartbeat_changes_nothing(self):
         self.poller.last_beat = 0.0
         self.run_pull()
