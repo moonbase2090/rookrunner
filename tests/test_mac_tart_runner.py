@@ -151,3 +151,31 @@ class ParseTimeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FallbackDecisionTests(unittest.TestCase):
+    decide = staticmethod(M["fallback_decision"])
+
+    def jobs(self, mine="queued", other="completed"):
+        return [
+            {"id": 1, "status": mine},
+            {"id": 2, "status": other},
+        ]
+
+    def test_long_wait_with_nothing_running_falls_back(self):
+        self.assertTrue(self.decide(self.jobs(), 1, 601, False, True, 600))
+
+    def test_short_wait_is_left_alone(self):
+        self.assertFalse(self.decide(self.jobs(), 1, 599, False, True, 600))
+
+    def test_run_with_a_running_job_is_not_cancelled(self):
+        self.assertFalse(self.decide(self.jobs(other="in_progress"), 1, 900, False, True, 600))
+
+    def test_failed_switch_does_not_cancel(self):
+        self.assertFalse(self.decide(self.jobs(), 1, 900, False, False, 600))
+
+    def test_job_already_moved_is_not_moved_again(self):
+        self.assertFalse(self.decide(self.jobs(), 1, 900, True, True, 600))
+
+    def test_job_that_started_meanwhile_is_not_cancelled(self):
+        self.assertFalse(self.decide(self.jobs(mine="in_progress"), 1, 900, False, True, 600))

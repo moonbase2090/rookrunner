@@ -15,6 +15,7 @@ The JIT runner config is a credential: it goes to the VM over the Tart guest
 agent's stdin and is never logged, printed or written to disk on the host.
 """
 
+import datetime
 import json
 import os
 import re
@@ -98,9 +99,23 @@ def count_macos(vms, os_of):
     return n
 
 
-def parse_time(value):
-    import datetime
+def fallback_decision(run_jobs, job_id, waited_s, already_sent, switch_ok, limit_s=None):
+    """Whether to cancel and re-run a run so its waiting macOS job goes hosted.
 
+    run_jobs: the run's latest jobs. Never cancels a run in which any job has
+    started, a job that is no longer queued, a job already moved once, a job
+    that has not waited long enough, or when the switch could not be set.
+    """
+    limit_s = FALLBACK_WAIT_S if limit_s is None else limit_s
+    if already_sent or not switch_ok or waited_s < limit_s:
+        return False
+    me = [j for j in run_jobs if j.get("id") == job_id]
+    if not me or me[0].get("status") != "queued":
+        return False
+    return not any(j.get("status") == "in_progress" for j in run_jobs)
+
+
+def parse_time(value):
     return datetime.datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
 
 
@@ -379,12 +394,15 @@ class Poller:
         return True
 
     def set_switch(self, value):
+        """Returns True when every repository now has the value."""
         # New macOS jobs go to the Mac only while MAC_CI_RUNNER is "tart" and
         # MAC_CI_HEARTBEAT is recent. Any other value sends them to GitHub-hosted.
         if os.environ.get("MAC_CI_MANAGE_SWITCH", "1") != "1":
-            return
-        if self.set_var("MAC_CI_RUNNER", value):
+            return False
+        ok = self.set_var("MAC_CI_RUNNER", value)
+        if ok:
             log(f"MAC_CI_RUNNER={value}")
+        return ok
 
     def heartbeat(self):
         # Written every HEARTBEAT_S. If it stops (Mac off, asleep, logged out,
@@ -394,20 +412,21 @@ class Poller:
         if self.set_var("MAC_CI_HEARTBEAT", str(int(time.time()))):
             self.last_beat = time.time()
 
-    def fall_back(self, repo, demand):
-        """Move macOS jobs that waited too long for the Mac to GitHub-hosted.
+    def release_hold(self, repo):
+        if not self.hold_hosted_until:
+            return
+        if time.time() < self.hold_hosted_until and not self.routing_done(repo):
+            return
+        self.hold_hosted_until = 0
+        self.set_switch("tart")
 
-        The run is cancelled and re-run. Its routing job then sees
-        MAC_CI_RUNNER=hosted and picks the GitHub-hosted runner. The switch
-        stays on hosted until that routing job has finished, so the re-run
-        cannot land back on the Mac. Only runs whose macOS job is still queued
-        are touched.
+    def fall_back(self, repo, demand):
+        """Move a macOS job that waited too long for the Mac to GitHub-hosted.
+
+        Its run is cancelled and only its cancelled or failed jobs are re-run.
+        A run is left alone while any of its jobs is running. The switch stays
+        on hosted until the re-run's routing job has finished.
         """
-        if self.hold_hosted_until:
-            if time.time() < self.hold_hosted_until and not self.routing_done(repo):
-                return
-            self.hold_hosted_until = 0
-            self.set_switch("tart")
         now = time.time()
         for job_id, created in demand:
             if job_id in self.fallback_sent or not created:
@@ -417,18 +436,41 @@ class Poller:
                 continue
             try:
                 job = gh_json(f"repos/{repo}/actions/jobs/{job_id}")
-                if job.get("status") != "queued":
-                    continue
                 run_id = job["run_id"]
+                run_jobs = gh_json(
+                    f"repos/{repo}/actions/runs/{run_id}/jobs?filter=latest&per_page=100"
+                ).get("jobs", [])
+                if any(j.get("status") == "in_progress" for j in run_jobs):
+                    continue  # something in this run is running; try again later
+                switch_ok = self.set_switch("hosted")
+                if not fallback_decision(run_jobs, job_id, waited, False, switch_ok):
+                    if switch_ok:
+                        self.set_switch("tart")
+                    else:
+                        log(f"{repo}: could not switch to hosted; not moving job {job_id}")
+                    continue
                 self.fallback_sent.add(job_id)
-                self.set_switch("hosted")
                 self.hold_hosted_until = time.time() + 20 * 60
                 self.hold_runs = []
-                run(["gh", "run", "cancel", str(run_id), "--repo", repo], timeout=60)
-                for _ in range(45):
+                c = run(["gh", "run", "cancel", str(run_id), "--repo", repo], timeout=60)
+                done = False
+                for i in range(45):
                     if gh_json(f"repos/{repo}/actions/runs/{run_id}").get("status") == "completed":
+                        done = True
                         break
+                    if i == 0 and c.returncode:
+                        break
+                    if i % 5 == 4:
+                        self.last_beat = 0.0
+                        self.heartbeat()
                     time.sleep(4)
+                if not done:
+                    log(f"{repo}: run {run_id} did not cancel; leaving it")
+                    self.hold_hosted_until = 0
+                    self.set_switch("tart")
+                    return
+                # A full re-run, not rerun-failed-jobs: the routing job passed, and
+                # re-running only failed jobs would reuse its earlier "mac" choice.
                 r = run(
                     ["gh", "api", "-X", "POST", f"repos/{repo}/actions/runs/{run_id}/rerun"],
                     timeout=60,
@@ -442,10 +484,12 @@ class Poller:
                 latest = gh_json(f"repos/{repo}/actions/runs/{run_id}")
                 self.hold_runs = [(run_id, latest.get("run_attempt", 1))]
                 log(
-                    f"{repo}: job {job_id} waited {waited / 60:.0f} min for the Mac; re-ran run {run_id} on GitHub-hosted"
+                    f"{repo}: job {job_id} waited {waited / 60:.0f} min for the Mac; re-ran run {run_id} for GitHub-hosted"
                 )
             except Exception as e:
                 log(f"{repo}: fallback for job {job_id} failed: {e}")
+                self.hold_hosted_until = 0
+                self.set_switch("tart")
             return  # one at a time
 
     def routing_done(self, repo):
@@ -486,7 +530,8 @@ class Poller:
                 self.wait_reasons[repo] = msg
             else:
                 self.wait_reasons.pop(repo, None)
-            if self.hold_hosted_until or (why and demand):
+            self.release_hold(repo)
+            if not self.hold_hosted_until and why and demand:
                 self.fall_back(repo, demand)
             for _ in range(n):
                 name = f"{PREFIX}{time.strftime('%Y%m%d%H%M%S')}-{len(self.active)}{int(time.time()) % 1000}"

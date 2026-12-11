@@ -75,6 +75,9 @@ waited 10 minutes and the Mac cannot start a VM for it, the poller sets
 then sends it to GitHub-hosted. The poller sets `tart` again once that routing
 job has finished.
 
+The busy fallback handles one repository; with several in `MAC_CI_REPOS`,
+the hold on `hosted` is shared between them.
+
 A job already queued for the Mac when the Mac goes away stays queued. A
 scheduled workflow in the repository re-runs such a job after 20 minutes if
 the heartbeat is stale, and the re-run goes to GitHub-hosted.
