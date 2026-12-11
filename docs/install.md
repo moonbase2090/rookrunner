@@ -117,6 +117,21 @@ adapter; it must write one JSON evidence object with the same verified fields.
 If the gate fails, rollout stops before activating other units. Previous
 release directories remain installed for operator rollback.
 
+To inspect fleet versions, add a `repository` value (`owner/name`) to each
+unit in the credential-free inventory and run:
+
+```sh
+.venv/bin/python scripts/engine-release.py inspect --inventory fleet.json --format table
+```
+
+The default JSON output includes the running version, latest release, release
+kind, release-count lag, and status for each repository. The newest stable
+release is preferred; if a repository only publishes prereleases, the newest
+published prerelease is labeled `latest published`. A unit more than one
+release behind is marked `warning`. Release history comes from the public
+GitHub Releases API; unavailable history is shown as `unknown`. The command
+exits nonzero for warnings or unknown release status.
+
 The worker service remains bound to its configured repository and state
 directory. Keep the state directory at mode `0700`; the worker socket is mode
 `0600`. A host copy of the worker unit must set `NoNewPrivileges=yes`. The

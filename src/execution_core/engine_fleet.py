@@ -7,6 +7,8 @@ from pathlib import Path, PurePosixPath
 import re
 import shlex
 import subprocess
+import urllib.error
+import urllib.request
 
 _COHORT_FIELDS = {
     "source_commit",
@@ -19,6 +21,8 @@ _COHORT_FIELDS = {
     "supported_workflow_features",
 }
 _UNIT_FIELDS = {"name", "host", "python", "engine_root", "state_dir", "cohort"}
+_REPOSITORY = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_VERSION = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
 _COMMIT = re.compile(r"^[0-9a-f]{40,64}$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _SSH_DESTINATION = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.@:\[\]-]*$")
@@ -84,7 +88,11 @@ def _load_inventory(path):
                 raise ValueError(f"fleet cohort {name} {key} is invalid")
     names = set()
     for unit in units:
-        if not isinstance(unit, dict) or set(unit) != _UNIT_FIELDS:
+        if (
+            not isinstance(unit, dict)
+            or set(unit) - (_UNIT_FIELDS | {"repository"})
+            or not set(unit) >= _UNIT_FIELDS
+        ):
             raise ValueError("fleet unit fields are invalid")
         name = _clean_text(unit["name"], name="unit name")
         if name in names:
@@ -100,6 +108,10 @@ def _load_inventory(path):
         unit["state_dir"] = _absolute_path(unit["state_dir"], name="state directory")
         if unit["cohort"] not in cohorts:
             raise ValueError(f"fleet unit {name} names an unknown cohort")
+        if "repository" in unit and (
+            not isinstance(unit["repository"], str) or not _REPOSITORY.fullmatch(unit["repository"])
+        ):
+            raise ValueError(f"fleet unit {name} repository is invalid")
     return cohorts, units
 
 
@@ -177,11 +189,85 @@ def _inspect_unit(unit, expected, ssh=subprocess.run):
     }
 
 
-def inspect_fleet(inventory_path, *, ssh=subprocess.run):
+def stable_releases(repository, *, opener=urllib.request.urlopen):
+    """Read published stable semver releases from the repository's public GitHub API."""
+    if not isinstance(repository, str) or not _REPOSITORY.fullmatch(repository):
+        raise ValueError("repository must be owner/name")
+    stable = []
+    published = []
+    for page in range(1, 11):
+        url = f"https://api.github.com/repos/{repository}/releases?per_page=100&page={page}"
+        request = urllib.request.Request(
+            url,
+            headers={"Accept": "application/vnd.github+json", "User-Agent": "Rookrunner"},
+        )
+        try:
+            with opener(request, timeout=10) as response:
+                payload = json.loads(response.read(2 * 1024 * 1024 + 1))
+        except (OSError, urllib.error.URLError, TimeoutError, json.JSONDecodeError):
+            return None
+        if not isinstance(payload, list) or len(payload) > 100:
+            return None
+        for release in payload:
+            if not isinstance(release, dict) or release.get("draft") is True:
+                continue
+            match = _VERSION.fullmatch(release.get("tag_name", ""))
+            if match:
+                version = ".".join(match.groups())
+                entry = (tuple(map(int, match.groups())), version)
+                published.append(entry)
+                if release.get("prerelease") is not True:
+                    stable.append(entry)
+        if len(payload) < 100:
+            break
+    selected = stable or published
+    kind = "stable" if stable else "latest published" if published else None
+    return {
+        "versions": [version for _key, version in sorted(set(selected), reverse=True)],
+        "kind": kind,
+    }
+
+
+def _release_drift(version, release_info):
+    if (
+        not isinstance(version, str)
+        or not _VERSION.fullmatch(version)
+        or not isinstance(release_info, dict)
+        or not release_info.get("versions")
+    ):
+        return None, None, "unknown"
+    current = version.removeprefix("v")
+    versions = release_info["versions"]
+    latest = versions[0]
+    current_match = _VERSION.fullmatch(current)
+    current_tuple = tuple(map(int, current_match.groups()))
+    lag = sum(
+        1
+        for released in versions
+        if tuple(map(int, _VERSION.fullmatch(released).groups())) > current_tuple
+    )
+    return latest, lag, "warning" if lag > 1 else "current"
+
+
+def inspect_fleet(inventory_path, *, ssh=subprocess.run, releases_by_repository=None):
     """Return a credential-free status report without changing any unit."""
 
     cohorts, units = _load_inventory(inventory_path)
-    return [
-        _inspect_unit(unit, cohorts[unit["cohort"]], ssh=ssh)
-        for unit in sorted(units, key=lambda item: item["name"])
-    ]
+    releases_by_repository = releases_by_repository or {}
+    report = []
+    for unit in sorted(units, key=lambda item: item["name"]):
+        item = _inspect_unit(unit, cohorts[unit["cohort"]], ssh=ssh)
+        repo = unit.get("repository")
+        version = item["engine"].get("package_version") if item["engine"] else None
+        releases = releases_by_repository.get(repo) if repo else None
+        latest, lag, release_status = _release_drift(version, releases)
+        item.update(
+            repository=repo,
+            running_version=version,
+            latest_release_version=latest,
+            latest_release_kind=(releases or {}).get("kind"),
+            release_lag=lag,
+            release_status=release_status,
+        )
+        report.append(item)
+    return report

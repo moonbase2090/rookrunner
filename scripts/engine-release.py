@@ -282,6 +282,7 @@ def main(argv=None):
     activate_command.add_argument("--root", type=Path, required=True)
     inspect_command = commands.add_parser("inspect")
     inspect_command.add_argument("--inventory", type=Path, required=True)
+    inspect_command.add_argument("--format", choices=("json", "table"), default="json")
     rollout_command = commands.add_parser(
         "rollout", help="install a release bundle and activate a cohort after a canary gate"
     )
@@ -312,11 +313,36 @@ def main(argv=None):
             activate(args.root, args.commit)
         elif args.command == "inspect":
             sys.path.insert(0, str(ROOT / "src"))
-            from execution_core.engine_fleet import inspect_fleet
+            from execution_core.engine_fleet import inspect_fleet, stable_releases
 
-            report = inspect_fleet(args.inventory)
-            print(json.dumps(report, sort_keys=True, separators=(",", ":")))
-            return 1 if any(unit["status"] != "ok" for unit in report) else 0
+            from execution_core.engine_fleet import _load_inventory
+
+            _cohorts, units = _load_inventory(args.inventory)
+            repositories = sorted({unit["repository"] for unit in units if "repository" in unit})
+            releases = {repo: stable_releases(repo) for repo in repositories}
+            report = inspect_fleet(args.inventory, releases_by_repository=releases)
+            if args.format == "table":
+                print("REPOSITORY                 RUNNING  LATEST RELEASE  LAG  STATUS")
+                for unit in report:
+                    repo = unit["repository"] or unit["unit"]
+                    lag = "?" if unit["release_lag"] is None else str(unit["release_lag"])
+                    state = unit["release_status"]
+                    latest_label = unit["latest_release_kind"] or "unknown"
+                    print(
+                        f"{repo:<27} {unit['running_version'] or '?'!s:<8} "
+                        f"{unit['latest_release_version'] or '?'!s:<14} {lag:<4} "
+                        f"{state} ({latest_label})"
+                    )
+            else:
+                print(json.dumps(report, sort_keys=True, separators=(",", ":")))
+            return (
+                1
+                if any(
+                    unit["status"] != "ok" or unit["release_status"] in {"warning", "unknown"}
+                    for unit in report
+                )
+                else 0
+            )
         elif args.command == "rollout":
             sys.path.insert(0, str(ROOT / "src"))
             from execution_core.engine_fleet import _load_inventory

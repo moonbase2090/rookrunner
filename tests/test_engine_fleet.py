@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: MIT
 
+import io
 import json
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from execution_core.engine_fleet import inspect_fleet
+from execution_core.engine_fleet import _release_drift, inspect_fleet, stable_releases
 
 
 class EngineFleetTests(unittest.TestCase):
@@ -85,6 +86,33 @@ class EngineFleetTests(unittest.TestCase):
         self.inventory_path.write_text(json.dumps(self.inventory), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "SSH destination"):
             inspect_fleet(self.inventory_path)
+
+    def test_prereleases_are_used_when_no_stable_release_exists(self):
+        payload = [
+            {"tag_name": "v0.1.24", "draft": False, "prerelease": True},
+            {"tag_name": "v0.1.23", "draft": False, "prerelease": True},
+            {"tag_name": "v0.1.30", "draft": True, "prerelease": False},
+        ]
+        releases = stable_releases(
+            "owner/repo",
+            opener=lambda *_args, **_kwargs: io.BytesIO(json.dumps(payload).encode()),
+        )
+        self.assertEqual(
+            releases,
+            {"versions": ["0.1.24", "0.1.23"], "kind": "latest published"},
+        )
+        self.assertEqual(_release_drift("0.1.22", releases), ("0.1.24", 2, "warning"))
+
+    def test_stable_releases_take_precedence_over_newer_prereleases(self):
+        payload = [
+            {"tag_name": "v0.2.0", "draft": False, "prerelease": True},
+            {"tag_name": "v0.1.9", "draft": False, "prerelease": False},
+        ]
+        releases = stable_releases(
+            "owner/repo",
+            opener=lambda *_args, **_kwargs: io.BytesIO(json.dumps(payload).encode()),
+        )
+        self.assertEqual(releases, {"versions": ["0.1.9"], "kind": "stable"})
 
 
 if __name__ == "__main__":
