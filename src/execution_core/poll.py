@@ -173,6 +173,7 @@ QUEUE_LIMIT = timedelta(hours=24)
 # died, so it is released and placed again. GitHub itself waits about a minute
 # to assign a runner, so ten minutes leaves room for a slow submit.
 CLAIM_STALE_SECONDS = 600
+_PULL_REF = re.compile(r"refs/pull/([0-9]+)/merge")
 # One response page. GitHub's maximum page size is 100.
 # https://docs.github.com/en/rest/using-the-rest-api/using-pagination-in-the-rest-api
 PAGE_SIZE = 100
@@ -3052,6 +3053,7 @@ class Pass:
         for key in stale:
             del pulls[key]
         self._note_pruned("pulls", len(stale))
+        self._drop_unneeded_waits(open_numbers=open_numbers)
 
     def _prune_deleted_tips(self, listed_refs):
         """Forget branch tips for branches that this pass's complete branch list no longer has."""
@@ -3063,6 +3065,67 @@ class Pass:
         for ref in stale:
             del tips[ref]
         self._note_pruned("tips", len(stale))
+        self._drop_unneeded_waits(listed_refs=listed_refs)
+
+    def _drop_unneeded_waits(self, open_numbers=None, listed_refs=None):
+        """Drop jobs waiting for capacity that nothing needs to run any more.
+
+        Nothing was placed or posted for a waiting job, so dropping it leaves
+        no run and no status behind. It is dropped when its pull request is
+        not in this pass's complete open list, when its branch is not in the
+        complete branch list, or, for a pull request, when a newer waiting job for
+        the same context and ref tests another head. Each drop is a skip with
+        its reason.
+        """
+
+        newest = {}
+        for entry in self.state.get("submissions") or []:
+            if is_capacity_wait(entry):
+                group = (entry.get("context"), entry["waiting"].get("ref"))
+                since = entry["waiting"].get("since")
+                since = since if isinstance(since, str) else ""
+                if group not in newest or since > newest[group][0]:
+                    newest[group] = (since, entry.get("tested_commit"))
+        dropped = []
+        for entry in list(self.state.get("submissions") or []):
+            if not is_capacity_wait(entry):
+                continue
+            ref = entry["waiting"].get("ref")
+            reason = None
+            number = _PULL_REF.fullmatch(ref) if isinstance(ref, str) else None
+            if number is not None and open_numbers is not None and number[1] not in open_numbers:
+                reason = "waiting_pull_closed"
+            elif (
+                isinstance(ref, str)
+                and number is None
+                and ref.startswith("refs/heads/")
+                and listed_refs is not None
+                and ref not in listed_refs
+            ):
+                reason = "waiting_branch_deleted"
+            elif number is not None:
+                # Only a pull request head is superseded by a newer one. Each
+                # pushed commit of a branch still wants its own result.
+                _since, tested = newest[(entry.get("context"), ref)]
+                if tested != entry.get("tested_commit"):
+                    reason = "waiting_superseded"
+            if reason is None:
+                continue
+            dropped.append(entry)
+            self._skip(
+                {
+                    "reason": reason,
+                    "event": entry.get("event"),
+                    "ref": ref,
+                    "context": entry.get("context"),
+                    "key": entry.get("key"),
+                }
+            )
+        if dropped:
+            self.state["submissions"] = [
+                item for item in self.state["submissions"] if not any(item is d for d in dropped)
+            ]
+            self._checkpoint()
 
     def _note_pruned(self, kind, count):
         if count == 0:

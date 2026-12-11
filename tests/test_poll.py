@@ -372,6 +372,135 @@ class QueueTests(unittest.TestCase):
             self.assertEqual(saved["submissions"][0]["state"], "claimed")
 
 
+class UnneededWaitTests(unittest.TestCase):
+    def _pass(self, directory, entries):
+        passed = poll_module.Pass.__new__(poll_module.Pass)
+        passed.state_dir = Path(directory)
+        passed.clock = datetime(2026, 11, 28, 12, 0, tzinfo=UTC)
+        passed.result = {"skipped": []}
+        passed.state = {
+            "version": 1,
+            "repository": "acme/demo",
+            "submissions": entries,
+            "completed": {},
+        }
+        return passed
+
+    def _wait(self, name, ref, commit, since, context="ci/test", **extra):
+        return {
+            "key": "poll-" + name * 64,
+            "state": "discovered",
+            "event": "pull_request" if "/pull/" in ref else "push",
+            "context": context,
+            "tested_commit": commit * 40,
+            "pending": False,
+            "waiting": {"since": since, "reason": "capacity", "ref": ref, "request": {}},
+            **extra,
+        }
+
+    def _names(self, passed):
+        return [item["key"][5] for item in passed.state["submissions"]]
+
+    def _reasons(self, passed):
+        return [(row["reason"], row["key"][5]) for row in passed.result["skipped"]]
+
+    def test_a_job_waiting_for_a_closed_pull_request_is_dropped_and_reported(self):
+        entries = [
+            self._wait("a", "refs/pull/5/merge", "1", "2026-11-28T10:00:00+00:00"),
+            self._wait("b", "refs/pull/6/merge", "2", "2026-11-28T10:00:00+00:00"),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            passed = self._pass(directory, entries)
+            passed._drop_unneeded_waits(open_numbers={"6"})
+            self.assertEqual(self._names(passed), ["b"])
+            self.assertEqual(self._reasons(passed), [("waiting_pull_closed", "a")])
+            saved = json.loads((Path(directory) / "poll.json").read_text())
+            self.assertEqual([item["key"][5] for item in saved["submissions"]], ["b"])
+
+    def test_a_job_waiting_for_a_deleted_branch_is_dropped_and_reported(self):
+        entries = [
+            self._wait("a", "refs/heads/gone", "1", "2026-11-28T10:00:00+00:00"),
+            self._wait("b", "refs/heads/main", "2", "2026-11-28T10:00:00+00:00"),
+            self._wait("c", "refs/pull/5/merge", "3", "2026-11-28T10:00:00+00:00"),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            passed = self._pass(directory, entries)
+            passed._drop_unneeded_waits(listed_refs={"refs/heads/main"})
+            # A pull request ref is not a branch and is judged by the open list only.
+            self.assertEqual(self._names(passed), ["b", "c"])
+            self.assertEqual(self._reasons(passed), [("waiting_branch_deleted", "a")])
+
+    def test_an_older_waiting_head_is_dropped_when_a_newer_one_waits_for_the_same_ref(self):
+        entries = [
+            self._wait("a", "refs/pull/5/merge", "1", "2026-11-28T10:00:00+00:00"),
+            self._wait("b", "refs/pull/5/merge", "2", "2026-11-28T11:00:00+00:00"),
+            # Another context of the older head also goes; the same commit stays.
+            self._wait("c", "refs/pull/5/merge", "1", "2026-11-28T10:00:00+00:00", "ci/other"),
+            self._wait("d", "refs/pull/5/merge", "2", "2026-11-28T11:00:00+00:00", "ci/other"),
+            self._wait("e", "refs/pull/6/merge", "3", "2026-11-28T09:00:00+00:00"),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            passed = self._pass(directory, entries)
+            passed._drop_unneeded_waits()
+            self.assertEqual(self._names(passed), ["b", "d", "e"])
+            self.assertEqual(
+                self._reasons(passed), [("waiting_superseded", "a"), ("waiting_superseded", "c")]
+            )
+
+    def test_waiting_pushes_of_one_branch_all_stay_because_each_commit_wants_a_result(self):
+        entries = [
+            self._wait("a", "refs/heads/main", "1", "2026-11-28T10:00:00+00:00"),
+            self._wait("b", "refs/heads/main", "2", "2026-11-28T11:00:00+00:00"),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            passed = self._pass(directory, entries)
+            passed._drop_unneeded_waits(listed_refs={"refs/heads/main"})
+            self.assertEqual(self._names(passed), ["a", "b"])
+            self.assertEqual(passed.result["skipped"], [])
+
+    def test_an_entry_that_is_not_waiting_is_never_dropped(self):
+        entries = [
+            self._wait("a", "refs/pull/5/merge", "1", "x", state="claimed", run_id="r1"),
+            self._wait("b", "refs/pull/5/merge", "1", "x"),
+        ]
+        entries[0].pop("waiting")
+        with tempfile.TemporaryDirectory() as directory:
+            passed = self._pass(directory, entries)
+            passed._drop_unneeded_waits(open_numbers=set(), listed_refs=set())
+            self.assertEqual(self._names(passed), ["a"])
+            self.assertEqual(self._reasons(passed), [("waiting_pull_closed", "b")])
+
+    def test_the_pass_drops_the_waits_when_it_prunes_closed_pull_requests_and_deleted_branches(
+        self,
+    ):
+        entries = [
+            self._wait("a", "refs/pull/5/merge", "1", "2026-11-28T10:00:00+00:00"),
+            self._wait("b", "refs/heads/gone", "2", "2026-11-28T10:00:00+00:00"),
+            self._wait("c", "refs/pull/6/merge", "3", "2026-11-28T10:00:00+00:00"),
+        ]
+        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stderr(io.StringIO()):
+            passed = self._pass(directory, entries)
+            passed.state["pulls"] = {"5": {}, "6": {}}
+            passed.state["tips"] = {"refs/heads/gone": "9" * 40}
+            passed._prune_closed_pulls({"6"})
+            self.assertEqual(self._names(passed), ["b", "c"])
+            passed._prune_deleted_tips({"refs/heads/main"})
+            self.assertEqual(self._names(passed), ["c"])
+            self.assertEqual(
+                self._reasons(passed),
+                [("waiting_pull_closed", "a"), ("waiting_branch_deleted", "b")],
+            )
+
+    def test_nothing_is_dropped_without_a_reason_and_nothing_is_saved(self):
+        entries = [self._wait("a", "refs/pull/5/merge", "1", "2026-11-28T10:00:00+00:00")]
+        with tempfile.TemporaryDirectory() as directory:
+            passed = self._pass(directory, entries)
+            passed._drop_unneeded_waits(open_numbers={"5"}, listed_refs={"refs/heads/main"})
+            self.assertEqual(self._names(passed), ["a"])
+            self.assertEqual(passed.result["skipped"], [])
+            self.assertFalse((Path(directory) / "poll.json").exists())
+
+
 class StaleClaimTests(unittest.TestCase):
     def _pass(self, directory, entries, now):
         passed = poll_module.Pass.__new__(poll_module.Pass)

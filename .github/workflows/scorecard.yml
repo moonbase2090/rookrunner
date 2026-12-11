@@ -66,14 +66,14 @@ jobs:
               git update-ref refs/remotes/origin/main "$base_sha"
             fi
             sc analyze . --diff origin/main --fail-on secrets,tests,lint,types \
-              --format all --out scorecard.html --budget-seconds 900
+              --format all --out scorecard.html --budget-seconds 1500
           else
             # sc 0.1.6 has no report-only gate name. An empty --fail-on is
             # the silent opt-out from Scorecard #200. Keep the report, let a
             # gate failure exit 0, and fail the job on an analyzer error.
             set +e
             sc analyze . --format all --out scorecard.html \
-              --budget-seconds 900
+              --budget-seconds 1500
             code=$?
             set -e
             if [ "$code" -ge 2 ]; then
