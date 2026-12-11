@@ -72,9 +72,9 @@ new jobs use GitHub-hosted macOS.
 When the Mac is up but busy, a job can wait behind the one CI VM. If a job has
 waited 10 minutes and the Mac cannot start a VM for it, the poller checks that
 no job in its run is in progress and that it can set `MAC_CI_RUNNER` to
-`hosted`. Otherwise it leaves the run alone. It cancels the run and re-runs
-only failed jobs; the poller sets `tart` again once the routing job has
-finished.
+`hosted`. Otherwise it leaves the run alone. It cancels and re-runs the whole
+run so the routing job can select the hosted runner; the poller sets `tart`
+again once that routing job has finished.
 
 The busy fallback handles one repository; with several in `MAC_CI_REPOS`,
 the hold on `hosted` is shared between them.

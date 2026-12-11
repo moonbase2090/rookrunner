@@ -11,8 +11,8 @@ This file does not reconstruct earlier milestones.
   Tart VM that is deleted when the job ends. It uses single-use runners scoped
   to one repository, keeps a VM slot free for other work, and sends jobs back
   to GitHub-hosted runners while it is stopped. A busy fallback leaves a run
-  with an active job alone, requires the hosted switch to succeed, and retries
-  only failed jobs.
+  with an active job alone, requires the hosted switch to succeed, and re-runs
+  the whole run so its routing job can select GitHub-hosted.
 - Regression tests cover a stored plan whose upload step holds a `retention-days`
   of 0, 91 or an empty value, `compression-level`, or another unknown input:
   the executor does not accept it. The owned-upload design now says an omitted
