@@ -12,6 +12,17 @@ This file does not reconstruct earlier milestones.
   runner is moved to the Mac, even while the Mac is busy, and queues behind
   the running VM. The busy-to-hosted fallback is off unless
   `MAC_CI_BUSY_FALLBACK=1`; GitHub-hosted is used when the Mac is offline.
+- A worker can keep a copy of each finished run off the host, in an
+  S3-compatible bucket: the run record, its masked output, and the worker's
+  journal lines for the run's time window. `run.get`, `run.logs` and the
+  new `dashboard --run RUN_ID` answer from the copy when the state directory
+  no longer holds the run, for example after a host rebuild. Set it with
+  `--log-archive-endpoint`, `--log-archive-bucket` and
+  `--log-archive-credentials`, plus an optional separate read credential.
+  A failed upload never changes the run; it is retried and shown under
+  `log_archive` in `worker.describe`. Retention is the bucket's lifecycle
+  rule. Without these flags nothing leaves the host and `worker.describe`
+  reports the archive as unconfigured. See `docs/design/log-archive.md`.
 - `deploy/mac-tart-runner` runs macOS CI jobs on a Mac, one job per fresh
   Tart VM that is deleted when the job ends. It uses single-use runners scoped
   to one repository, keeps a VM slot free for other work, and sends jobs back
