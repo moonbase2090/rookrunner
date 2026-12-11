@@ -96,6 +96,10 @@ class FakeGh:
         return {"workflow_runs": self.runs.get(status, [])}
 
 
+def run(rid, updated, head="o/r"):
+    return {"id": rid, "updated_at": updated, "head_repository": {"full_name": head}}
+
+
 def job(jid, status="queued", labels=None):
     return {
         "id": jid,
@@ -108,13 +112,36 @@ def job(jid, status="queued", labels=None):
 class ScannerTests(unittest.TestCase):
     def test_only_queued_jobs_with_the_label(self):
         gh = FakeGh(
-            {"queued": [{"id": 7, "updated_at": "t1"}]},
+            {"queued": [run(7, "t1")]},
             {7: [job(1), job(2, "in_progress"), job(3, labels=["macos-latest"])]},
         )
         self.assertEqual(JobScanner(gh).queued("o/r"), [(1, "2026-12-11T19:00:00Z")])
 
-    def test_unchanged_run_is_not_read_again(self):
+    def test_a_run_from_a_fork_is_never_served(self):
+        gh = FakeGh(
+            {"queued": [run(7, "t1", head="someone/r"), run(8, "t1")]},
+            {7: [job(1)], 8: [job(2)]},
+        )
+        sc = JobScanner(gh)
+        self.assertEqual(sc.queued("o/r"), [(2, "2026-12-11T19:00:00Z")])
+        self.assertFalse(any("/runs/7/" in c for c in gh.calls))
+
+    def test_a_fork_run_is_not_moved_from_hosted_to_the_mac(self):
+        hosted = job(1, labels=["macos-latest"])
+        route = {"id": 9, "status": "completed", "name": M["ROUTE_JOB"], "labels": []}
+        gh = FakeGh({"queued": [run(7, "t1", head="someone/r")]}, {7: [route, hosted]})
+        self.assertEqual(JobScanner(gh).queued_hosted("o/r"), [])
+
+    def test_a_run_without_a_head_repository_is_refused(self):
         gh = FakeGh({"queued": [{"id": 7, "updated_at": "t1"}]}, {7: [job(1)]})
+        self.assertEqual(JobScanner(gh).queued("o/r"), [])
+
+    def test_repository_names_compare_without_case(self):
+        gh = FakeGh({"queued": [run(7, "t1", head="O/R")]}, {7: [job(1)]})
+        self.assertEqual(JobScanner(gh).queued("o/r"), [(1, "2026-12-11T19:00:00Z")])
+
+    def test_unchanged_run_is_not_read_again(self):
+        gh = FakeGh({"queued": [run(7, "t1")]}, {7: [job(1)]})
         sc = JobScanner(gh)
         sc.queued("o/r")
         n = sum("/jobs?" in c for c in gh.calls)
@@ -122,15 +149,15 @@ class ScannerTests(unittest.TestCase):
         self.assertEqual(sum("/jobs?" in c for c in gh.calls), n)
 
     def test_changed_run_is_read_again(self):
-        gh = FakeGh({"queued": [{"id": 7, "updated_at": "t1"}]}, {7: [job(1)]})
+        gh = FakeGh({"queued": [run(7, "t1")]}, {7: [job(1)]})
         sc = JobScanner(gh)
         sc.queued("o/r")
-        gh.runs["queued"] = [{"id": 7, "updated_at": "t2"}]
+        gh.runs["queued"] = [run(7, "t2")]
         gh.jobs[7] = [job(1, "in_progress")]
         self.assertEqual(sc.queued("o/r"), [])
 
     def test_finished_runs_are_forgotten(self):
-        gh = FakeGh({"queued": [{"id": 7, "updated_at": "t1"}]}, {7: [job(1)]})
+        gh = FakeGh({"queued": [run(7, "t1")]}, {7: [job(1)]})
         sc = JobScanner(gh)
         sc.queued("o/r")
         gh.runs["queued"] = []

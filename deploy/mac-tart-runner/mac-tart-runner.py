@@ -200,6 +200,17 @@ def free_pct():
     return 100.0 * st.f_bavail / st.f_blocks
 
 
+def from_this_repo(run, repo):
+    """True when the run's code comes from `repo` itself, not from a fork.
+
+    A pull request from a fork runs in this repository with the fork's own
+    workflow file, so the workflow cannot be trusted to keep its jobs off the
+    Mac. This is the check a fork cannot edit. A run with no head repository is
+    refused."""
+    head = (run.get("head_repository") or {}).get("full_name") or ""
+    return head.lower() == repo.lower()
+
+
 class JobScanner:
     """Finds queued LABEL jobs. Reads a run's jobs only when the run changed."""
 
@@ -219,6 +230,8 @@ class JobScanner:
                 "workflow_runs", []
             )
             for wr in runs:
+                if not from_this_repo(wr, repo):
+                    continue
                 live.add(wr["id"])
                 cached = self.seen.get(wr["id"])
                 if cached and cached[0] == wr["updated_at"]:
