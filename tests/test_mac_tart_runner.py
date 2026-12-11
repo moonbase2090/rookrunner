@@ -396,7 +396,9 @@ if __name__ == "__main__":
 HOOK = ROOT / "deploy/mac-tart-runner/job-started-hook.sh"
 
 
-def run_hook(event, payload, repo="o/r", tmp=None, path="/usr/bin:/bin:/usr/sbin:/sbin"):
+def run_hook(
+    event, payload, repo="o/r", tmp=None, path="/usr/bin:/bin:/usr/sbin:/sbin", shell=None
+):
     env = {"PATH": path, "GITHUB_EVENT_NAME": event}
     if repo is not None:
         env["GITHUB_REPOSITORY"] = repo
@@ -404,7 +406,8 @@ def run_hook(event, payload, repo="o/r", tmp=None, path="/usr/bin:/bin:/usr/sbin
         f = Path(tmp) / "event.json"
         f.write_text(json.dumps(payload))
         env["GITHUB_EVENT_PATH"] = str(f)
-    return subprocess.run(["/bin/sh", str(HOOK)], env=env, capture_output=True, text=True)
+    cmd = shell or ["/bin/sh"]
+    return subprocess.run([*cmd, str(HOOK)], env=env, capture_output=True, text=True)
 
 
 def pr(head):
@@ -435,6 +438,15 @@ class JobStartedHookTests(unittest.TestCase):
         r = self.hook("pull_request", pr("someone/r"))
         self.assertEqual(r.returncode, 1)
         self.assertIn("someone/r", r.stderr)
+
+    def test_the_runner_runs_the_hook_with_bash_e_and_the_answer_is_the_same(self):
+        # The runner starts a hook as: bash --noprofile --norc -e -o pipefail <file>
+        shell = ["/bin/bash", "--noprofile", "--norc", "-e", "-o", "pipefail"]
+        for head, code in (("someone/r", 1), (None, 1), ("o/r", 0)):
+            r = run_hook("pull_request", pr(head), "o/r", self.tmp, shell=shell)
+            self.assertEqual(r.returncode, code, head)
+            if code:
+                self.assertIn("refusing", r.stderr, head)
 
     def test_pull_request_from_the_same_repository_runs(self):
         self.assertEqual(self.hook("pull_request", pr("o/r")).returncode, 0)

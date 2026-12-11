@@ -40,9 +40,9 @@ print(v if isinstance(v, str) else "")' "$1" "$file" 2>/dev/null
   fi
 }
 
-head=$(field pull_request.head.repo.full_name)
+head=$(field pull_request.head.repo.full_name) || head=""
 base="${GITHUB_REPOSITORY:-}"
-[ -n "$base" ] || base=$(field repository.full_name)
+[ -n "$base" ] || base=$(field repository.full_name) || base=""
 
 lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
 if [ -n "$head" ] && [ -n "$base" ] && [ "$(lower "$head")" = "$(lower "$base")" ]; then
