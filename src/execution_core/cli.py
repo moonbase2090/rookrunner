@@ -929,6 +929,49 @@ def _add_key_dir(parser):
     )
 
 
+def _add_log_archive_arguments(parser):
+    group = parser.add_argument_group(
+        "log archive",
+        "Copy each finished run's record, masked output and the worker's journal lines for "
+        "the run to an S3-compatible bucket, so run.get and run.logs still answer after this "
+        "state directory is lost. Off unless endpoint, bucket and credentials are all given. "
+        "Retention is the bucket's lifecycle rule.",
+    )
+    group.add_argument(
+        "--log-archive-endpoint", help="https URL of the S3-compatible service, no path"
+    )
+    group.add_argument("--log-archive-bucket", help="bucket name")
+    group.add_argument("--log-archive-region", default="auto", help="signing region (default auto)")
+    group.add_argument(
+        "--log-archive-prefix", default="", help="key prefix ending in /, default none"
+    )
+    group.add_argument(
+        "--log-archive-credentials",
+        help=(
+            "private JSON file with access_key_id and secret_access_key; "
+            "a write-only token is enough for uploads"
+        ),
+    )
+    group.add_argument(
+        "--log-archive-read-credentials",
+        help="private JSON file with a token that can read the bucket, for run.get and "
+        "run.logs of archived runs (default: the upload credentials)",
+    )
+
+
+def _log_archive_config(args):
+    from .log_archive import make_config
+
+    return make_config(
+        args.log_archive_endpoint,
+        args.log_archive_bucket,
+        args.log_archive_credentials,
+        region=args.log_archive_region,
+        prefix=args.log_archive_prefix,
+        read_credentials=args.log_archive_read_credentials,
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description="Rookrunner development execution contract")
     parser.add_argument(
@@ -1156,6 +1199,7 @@ def main():
             "without a compiler cache."
         ),
     )
+    _add_log_archive_arguments(worker)
     plan = commands.add_parser(
         "storage-plan",
         help="report bytes a finished-folder prune would free; nothing is deleted",
@@ -1688,6 +1732,7 @@ def main():
                 package_cache_max_bytes=args.package_cache_max_bytes,
                 compiler_cache=not args.no_compiler_cache,
                 compiler_cache_binary=args.compiler_cache_binary,
+                log_archive=_log_archive_config(args),
             )
             return
         if args.command == "describe":
