@@ -7,6 +7,14 @@ This file does not reconstruct earlier milestones.
 
 ## [Unreleased]
 
+- A job waiting for capacity is dropped when nothing needs it to run: its pull
+  request is no longer in the complete open list, its branch is no longer in
+  the complete branch list, or, for a pull request, a newer waiting job for the
+  same context and ref tests another head. Waiting pushes of one branch all
+  stay: each commit wants its own result. Each drop is a skip with the reason
+  `waiting_pull_closed`, `waiting_branch_deleted` or `waiting_superseded`.
+  Nothing was placed or posted for a waiting job, so nothing is left behind.
+  Runs already queued on a worker are not touched.
 - The poll state file shrinks in two steps when a save would pass its size
   limit. After dropping the completed record of a commit nothing names, it
   keeps only the records of commits a later pass can still need: the head, base
