@@ -61,6 +61,24 @@ keeps waiting for it; re-run it after the poller is back, or after changing
 the variable. If the Mac goes offline without a clean stop, set the variable
 to `hosted` by hand: `gh variable set MAC_CI_RUNNER --repo OWNER/REPO --body hosted`.
 
+## Fallback to GitHub-hosted runners
+
+The workflow's routing job sends a new macOS job to the Mac only while
+`MAC_CI_RUNNER` is `tart` and `MAC_CI_HEARTBEAT` was written in the last 6
+minutes. The poller writes the heartbeat every 2 minutes. If the Mac is off,
+asleep, logged out, or the poller is not running, the heartbeat goes stale and
+new jobs use GitHub-hosted macOS.
+
+When the Mac is up but busy, a job can wait behind the one CI VM. If a job has
+waited 10 minutes and the Mac cannot start a VM for it, the poller sets
+`MAC_CI_RUNNER` to `hosted`, cancels that run and re-runs it. The routing job
+then sends it to GitHub-hosted. The poller sets `tart` again once that routing
+job has finished.
+
+A job already queued for the Mac when the Mac goes away stays queued. A
+scheduled workflow in the repository re-runs such a job after 20 minutes if
+the heartbeat is stale, and the re-run goes to GitHub-hosted.
+
 ## Install
 
 ```sh

@@ -95,7 +95,12 @@ class FakeGh:
 
 
 def job(jid, status="queued", labels=None):
-    return {"id": jid, "status": status, "labels": labels if labels is not None else [LABEL]}
+    return {
+        "id": jid,
+        "status": status,
+        "labels": labels if labels is not None else [LABEL],
+        "created_at": "2026-12-11T19:00:00Z",
+    }
 
 
 class ScannerTests(unittest.TestCase):
@@ -104,14 +109,14 @@ class ScannerTests(unittest.TestCase):
             {"queued": [{"id": 7, "updated_at": "t1"}]},
             {7: [job(1), job(2, "in_progress"), job(3, labels=["macos-latest"])]},
         )
-        self.assertEqual(JobScanner(gh).queued("o/r"), [1])
+        self.assertEqual(JobScanner(gh).queued("o/r"), [(1, "2026-12-11T19:00:00Z")])
 
     def test_unchanged_run_is_not_read_again(self):
         gh = FakeGh({"queued": [{"id": 7, "updated_at": "t1"}]}, {7: [job(1)]})
         sc = JobScanner(gh)
         sc.queued("o/r")
         n = sum("/jobs?" in c for c in gh.calls)
-        self.assertEqual(sc.queued("o/r"), [1])
+        self.assertEqual(sc.queued("o/r"), [(1, "2026-12-11T19:00:00Z")])
         self.assertEqual(sum("/jobs?" in c for c in gh.calls), n)
 
     def test_changed_run_is_read_again(self):
@@ -137,6 +142,11 @@ class NameTests(unittest.TestCase):
         self.assertFalse(is_ci_vm("ci-mac-proof"))
         self.assertFalse(is_ci_vm("macos-tahoe-base"))
         self.assertFalse(is_ci_vm("ci-mac-2026121112022-1"))
+
+
+class ParseTimeTests(unittest.TestCase):
+    def test_github_timestamps_become_epoch_seconds(self):
+        self.assertEqual(M["parse_time"]("1970-01-01T00:10:00Z"), 600)
 
 
 if __name__ == "__main__":
