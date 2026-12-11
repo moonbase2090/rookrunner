@@ -38,6 +38,11 @@ _PREFIX = re.compile(r"^(?:[A-Za-z0-9._-]+/)*$")
 _RUN_ID = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 
 
+def archivable_run_id(run_id):
+    """Whether a run id can name archive objects without escaping."""
+    return isinstance(run_id, str) and _RUN_ID.fullmatch(run_id) is not None
+
+
 class ArchiveError(Exception):
     """An archive request failed. The message never carries a credential."""
 
@@ -206,7 +211,7 @@ class LogArchive:
         self._clock = clock or (lambda: datetime.now(UTC))
 
     def key(self, run_id, name):
-        if not isinstance(run_id, str) or not _RUN_ID.fullmatch(run_id):
+        if not archivable_run_id(run_id):
             raise ArchiveError("run id cannot name an archive object")
         return f"{self.config.prefix}runs/{run_id}/{name}"
 

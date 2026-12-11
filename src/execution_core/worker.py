@@ -94,7 +94,7 @@ from .actions import (
 )
 from .artifacts import ArtifactError, file_identity, named_manifest, read_bytes
 from .upload import load_uploads
-from .log_archive import ArchiveError, LogArchive, journal_window
+from .log_archive import ArchiveError, LogArchive, archivable_run_id, journal_window
 from .attempt import AttemptError, materialize_attempt
 from . import cpu_budget
 from .concurrency import MAX_PENDING, decide, eligible_runs, group_keys, resolve_groups
@@ -907,6 +907,7 @@ class Worker:
                     run_id TEXT PRIMARY KEY,
                     state TEXT NOT NULL,
                     attempts INTEGER NOT NULL DEFAULT 0,
+                    generation INTEGER NOT NULL DEFAULT 0,
                     next_at REAL NOT NULL DEFAULT 0,
                     error TEXT
                 );
@@ -1045,13 +1046,14 @@ class Worker:
 
         with self.guard:
             row = self.db.execute(
-                "SELECT run_id, attempts FROM log_archive WHERE state='pending' AND next_at<=? "
+                "SELECT run_id, attempts, generation FROM log_archive "
+                "WHERE state='pending' AND next_at<=? "
                 "ORDER BY next_at, run_id LIMIT 1",
                 (wall_clock(),),
             ).fetchone()
             if row is None:
                 return False
-            run_id, attempts = row
+            run_id, attempts, generation = row
             try:
                 record = self.get(run_id)
             except Fault:
@@ -1073,9 +1075,9 @@ class Worker:
             error = str(exc)[:512]
         with self.guard, self.db:
             current = self.db.execute(
-                "SELECT attempts FROM log_archive WHERE run_id=? AND state='pending'", (run_id,)
+                "SELECT generation FROM log_archive WHERE run_id=? AND state='pending'", (run_id,)
             ).fetchone()
-            if current is None or current[0] != attempts:
+            if current is None or current[0] != generation:
                 # The run was saved again meanwhile: its copy is owed afresh.
                 return True
             if error is None:
@@ -1113,7 +1115,7 @@ class Worker:
     def _archived(self, run_id, fault):
         """The archived manifest for a run this state does not hold, or the original fault."""
 
-        if self.archive is None:
+        if self.archive is None or not archivable_run_id(run_id):
             raise fault
         try:
             manifest = self.archive.manifest(run_id)
@@ -1369,7 +1371,8 @@ class Worker:
             # (cleanup confirmed after a lost run) uploads the copy again.
             self.db.execute(
                 "INSERT INTO log_archive (run_id, state, next_at) VALUES (?, 'pending', 0) "
-                "ON CONFLICT(run_id) DO UPDATE SET state='pending', attempts=0, next_at=0",
+                "ON CONFLICT(run_id) DO UPDATE SET state='pending', attempts=0, next_at=0, "
+                "generation=generation+1",
                 (record["run_id"],),
             )
             self.archive_wake.set()
