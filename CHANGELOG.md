@@ -7,6 +7,17 @@ This file does not reconstruct earlier milestones.
 
 ## [Unreleased]
 
+- A worker can keep a copy of each finished run off the host, in an
+  S3-compatible bucket: the run record, its masked output, and the worker's
+  journal lines for the run's time window. `run.get`, `run.logs` and the
+  new `dashboard --run RUN_ID` answer from the copy when the state directory
+  no longer holds the run, for example after a host rebuild. Set it with
+  `--log-archive-endpoint`, `--log-archive-bucket` and
+  `--log-archive-credentials`, plus an optional separate read credential.
+  A failed upload never changes the run; it is retried and shown under
+  `log_archive` in `worker.describe`. Retention is the bucket's lifecycle
+  rule. Without these flags nothing leaves the host and `worker.describe`
+  reports the archive as unconfigured. See `docs/design/log-archive.md`.
 - A job waiting for capacity is dropped when nothing needs it to run: its pull
   request is no longer in the complete open list, its branch is no longer in
   the complete branch list, or, for a pull request, a newer waiting job for the

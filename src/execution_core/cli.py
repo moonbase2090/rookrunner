@@ -1236,9 +1236,14 @@ def main():
         ),
     )
     commands.add_parser("mcp", help="stdio MCP adapter for describe, get, list, and logs")
-    commands.add_parser(
+    dashboard = commands.add_parser(
         "dashboard",
         help="terminal view of runs, logs, artifacts, and cancel",
+    )
+    dashboard.add_argument(
+        "--run",
+        metavar="RUN_ID",
+        help="open this run first, also an archived run the worker's state no longer holds",
     )
     commands.add_parser(
         "status-page",
@@ -1646,7 +1651,7 @@ def main():
         if args.command == "dashboard":
             from .dashboard import serve_terminal
 
-            serve_terminal(args.state)
+            serve_terminal(args.state, args.run)
             return
         if args.command == "status-page":
             from .status_page import serve as serve_page

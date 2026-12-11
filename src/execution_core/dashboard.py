@@ -47,8 +47,10 @@ _KEY_LABEL = {
 }
 
 
-def serve_terminal(state):
+def serve_terminal(state, run_id=None):
     board = Dashboard(state)
+    if run_id is not None:
+        board.open_run(run_id)
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         sys.stdout.write(board.render())
         return
@@ -307,6 +309,28 @@ class Dashboard:
                 self.runs[index] = record
                 self.selected = index
                 break
+        self.artifact_index = 0
+        self._fetch_log(None, append=False)
+        self._load_artifacts()
+
+    def open_run(self, run_id):
+        """Show one run by id, also one the queue does not list.
+
+        A worker with a log archive answers for runs its state no longer holds,
+        such as the run a GitHub check names after the worker host was rebuilt.
+        """
+
+        reply = self._call("run.get", {"run_id": run_id})
+        if reply is None:
+            return
+        result = reply.get("result") if isinstance(reply, dict) else None
+        if "error" in reply or not isinstance(result, dict):
+            self.notes.append(
+                _error_line(run_id, reply) or "run.get worker response was not a protocol result"
+            )
+            return
+        self.detail = result
+        self.screen = "detail"
         self.artifact_index = 0
         self._fetch_log(None, append=False)
         self._load_artifacts()
