@@ -108,13 +108,16 @@ def job(jid, status="queued", labels=None):
 class ScannerTests(unittest.TestCase):
     def test_only_queued_jobs_with_the_label(self):
         gh = FakeGh(
-            {"queued": [{"id": 7, "updated_at": "t1"}]},
+            {"queued": [{"id": 7, "updated_at": "t1", "head_repository": {"full_name": "o/r"}}]},
             {7: [job(1), job(2, "in_progress"), job(3, labels=["macos-latest"])]},
         )
         self.assertEqual(JobScanner(gh).queued("o/r"), [(1, "2026-12-11T19:00:00Z")])
 
     def test_unchanged_run_is_not_read_again(self):
-        gh = FakeGh({"queued": [{"id": 7, "updated_at": "t1"}]}, {7: [job(1)]})
+        gh = FakeGh(
+            {"queued": [{"id": 7, "updated_at": "t1", "head_repository": {"full_name": "o/r"}}]},
+            {7: [job(1)]},
+        )
         sc = JobScanner(gh)
         sc.queued("o/r")
         n = sum("/jobs?" in c for c in gh.calls)
@@ -122,20 +125,44 @@ class ScannerTests(unittest.TestCase):
         self.assertEqual(sum("/jobs?" in c for c in gh.calls), n)
 
     def test_changed_run_is_read_again(self):
-        gh = FakeGh({"queued": [{"id": 7, "updated_at": "t1"}]}, {7: [job(1)]})
+        gh = FakeGh(
+            {"queued": [{"id": 7, "updated_at": "t1", "head_repository": {"full_name": "o/r"}}]},
+            {7: [job(1)]},
+        )
         sc = JobScanner(gh)
         sc.queued("o/r")
-        gh.runs["queued"] = [{"id": 7, "updated_at": "t2"}]
+        gh.runs["queued"] = [{"id": 7, "updated_at": "t2", "head_repository": {"full_name": "o/r"}}]
         gh.jobs[7] = [job(1, "in_progress")]
         self.assertEqual(sc.queued("o/r"), [])
 
     def test_finished_runs_are_forgotten(self):
-        gh = FakeGh({"queued": [{"id": 7, "updated_at": "t1"}]}, {7: [job(1)]})
+        gh = FakeGh(
+            {"queued": [{"id": 7, "updated_at": "t1", "head_repository": {"full_name": "o/r"}}]},
+            {7: [job(1)]},
+        )
         sc = JobScanner(gh)
         sc.queued("o/r")
         gh.runs["queued"] = []
         self.assertEqual(sc.queued("o/r"), [])
         self.assertEqual(sc.seen, {})
+
+    def test_runs_from_a_fork_get_no_vm(self):
+        fork = {"id": 8, "updated_at": "t1", "head_repository": {"full_name": "someone/r"}}
+        bare = {"id": 9, "updated_at": "t1"}
+        gh = FakeGh(
+            {
+                "queued": [
+                    fork,
+                    bare,
+                    {"id": 7, "updated_at": "t1", "head_repository": {"full_name": "o/r"}},
+                ]
+            },
+            {7: [job(1)], 8: [job(2), job(4, labels=["macos-latest"])], 9: [job(3)]},
+        )
+        sc = JobScanner(gh)
+        self.assertEqual(sc.queued("o/r"), [(1, "2026-12-11T19:00:00Z")])
+        self.assertEqual(sc.queued_hosted("o/r"), [])
+        self.assertFalse(any("/runs/8/" in c or "/runs/9/" in c for c in gh.calls))
 
 
 class NameTests(unittest.TestCase):

@@ -54,6 +54,15 @@ runs-on: ${{ matrix.os == 'macos-latest' && vars.MAC_CI_RUNNER == 'tart' && (git
 The job name stays the same, so status checks keep their names. Pull
 requests from forks always use GitHub-hosted runners.
 
+That condition lives in workflow files a pull request can edit, so the poller
+checks too: it starts no VM for a run whose code comes from another repository
+(a fork), or whose source repository is not given, and logs the run once. A
+fork's job that names the label can still be picked up by a VM started for a
+job of the repository itself while both are queued, because GitHub, not the
+poller, gives jobs to runners. Keep the runner's group closed to public
+repositories, or require approval for fork pull request workflows, for the
+full guard.
+
 The poller sets the repository variable `MAC_CI_RUNNER` to `tart` when it
 starts and to `hosted` when it stops cleanly, so new runs go back to
 GitHub-hosted Macs while it is down. A job that was already queued for the Mac

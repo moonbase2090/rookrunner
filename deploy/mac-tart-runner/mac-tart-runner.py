@@ -82,6 +82,14 @@ def plan_launches(queued, n_active, ci_max, macos_running, free_pct, min_free_pc
     return n, ""
 
 
+def same_repo(workflow_run, repo):
+    """Whether a run's code comes from `repo` itself. A pull request from a fork
+    can edit its workflow to ask for LABEL; its jobs never get a VM here. A run
+    that does not say where its code comes from counts as a fork."""
+    head = workflow_run.get("head_repository") or {}
+    return head.get("full_name") == repo
+
+
 def queued_without_waiters(queued, active_vms, repo):
     """Return queued job IDs not covered by idle VMs waiting for a job."""
 
@@ -207,6 +215,7 @@ class JobScanner:
         self.gh = gh or gh_json
         self.seen = {}  # run id -> (updated_at, [queued job ids])
         self.hosted = {}  # run id -> [(job id, created_at, run id)] queued on hosted macOS
+        self.refused = set()  # fork run ids already logged
 
     def queued_hosted(self, repo):
         self.queued(repo)
@@ -220,6 +229,11 @@ class JobScanner:
             )
             for wr in runs:
                 live.add(wr["id"])
+                if not same_repo(wr, repo):
+                    if wr["id"] not in self.refused:
+                        self.refused.add(wr["id"])
+                        log(f"{repo}: run {wr['id']} comes from another repository; no VM for it")
+                    continue
                 cached = self.seen.get(wr["id"])
                 if cached and cached[0] == wr["updated_at"]:
                     out += cached[1]
@@ -248,6 +262,7 @@ class JobScanner:
             if rid not in live:
                 del self.seen[rid]
                 self.hosted.pop(rid, None)
+        self.refused &= live
         return out
 
 
