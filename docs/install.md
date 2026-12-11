@@ -75,8 +75,9 @@ Use a directory on the host's disk instead, one per run, and remove it when the
 run ends:
 
 ```sh
-run=$(mktemp -d "$HOME/scratch/proof-XXXXXX")   # create ~/scratch once
-TMPDIR=$run CARGO_TARGET_DIR=$run/target <command>
+mkdir -p "$HOME/scratch"
+run=$(mktemp -d "$HOME/scratch/proof-XXXXXX")
+TMPDIR=$run CARGO_TARGET_DIR=$run/target cargo test   # or any command
 rm -rf "$run"
 ```
 
