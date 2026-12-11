@@ -63,11 +63,18 @@ def tart_vms():
 
 
 def running_macos_vms():
-    # Linux guests do not count toward Apple's macOS VM limit.
+    # Only macOS guests count toward Apple's two-VM limit; Linux guests do not.
     n = 0
     for v in tart_vms():
-        if v.get("State") == "running" and v.get("Source") == "local":
-            n += 1  # local clones; a running Linux clone is counted too, which only errs toward caution
+        if v.get("State") != "running":
+            continue
+        r = run(["tart", "get", v["Name"], "--format", "json"])
+        try:
+            os_name = json.loads(r.stdout).get("OS", "darwin")
+        except ValueError:
+            os_name = "darwin"  # unknown counts, to err toward caution
+        if os_name != "linux":
+            n += 1
     return n
 
 
