@@ -103,8 +103,14 @@ and no name-length limit.
 | `overwrite` | Boolean `false`, or omitted |
 | `retention-days` | A decimal integer from 1 to 90, or omitted |
 
+An omitted `retention-days` is accepted. An explicit `0` or an empty value
+fails the 1 to 90 requirement, and so does an expression that resolves to an
+empty string or to any other value outside 1 to 90.
+
 Submission validates literal `retention-days` values. For an expression, the
-step validates the resolved value before recording any files. The worker keeps
+step validates the resolved value before recording any files. The executor
+also checks the stored plan: a plan that holds a `retention-days` outside 1 to
+90, `compression-level` or any other unknown input is not accepted. The worker keeps
 artifacts with the local run and applies its own retention policy.
 `compression-level` is unsupported and submission names the input field.
 
