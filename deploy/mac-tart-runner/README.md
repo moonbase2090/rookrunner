@@ -57,12 +57,9 @@ what keeps them off the Mac, because a fork's pull request runs the fork's own
 workflow file. The poller adds a check a fork cannot edit: it ignores every run
 whose head repository is not the repository it serves, so such a run does not
 make it start a VM and does not make it move a hosted job to the Mac. This
-limits what the poller starts. It does not decide which job a started runner
-takes: a runner registered for the repository takes any queued job with the
-label, so a fork's job queued at the same moment could still be assigned to a
-VM started for another job. Do not treat the Mac as closed to forks until
-assignment is bound to the job; the repository must also keep outside pull
-requests blocked (for example the collaborators-only interaction limit).
+limits what the poller starts. A started runner still takes any queued job
+with its label, so the job-started hook described under "Fork pull requests"
+below is what refuses a fork's job on the VM itself.
 
 The poller sets the repository variable `MAC_CI_RUNNER` to `tart` when it
 starts and to `hosted` when it stops cleanly, so new runs go back to
