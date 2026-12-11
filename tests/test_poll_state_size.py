@@ -64,6 +64,46 @@ class StateSizeTest(unittest.TestCase):
         kept = {meta["status_sha"] for meta in loaded["completed"].values()}
         self.assertEqual(kept, {commit(n) for n in range(5)})
 
+    def stale_tip_state(self):
+        """Every completed entry is named by a branch tip, so naming alone keeps all of them."""
+        count = poll._MAX_BODY // 200
+        completed = {f"poll-{n:064x}": entry(n) for n in range(count)}
+        tips = {f"refs/heads/branch-{n}": commit(n) for n in range(count)}
+        tips["refs/heads/main"] = commit(3)
+        pulls = {"7": {"head": commit(0), "base": commit(2), "merge": commit(1)}}
+        running = {
+            "key": "poll-run",
+            "state": "claimed",
+            "tested_commit": commit(4),
+            "status_sha": commit(4),
+        }
+        return state(
+            completed,
+            tips=tips,
+            pulls=pulls,
+            submissions=[running],
+            default_branch="main",
+        )
+
+    def test_a_commit_only_a_branch_tip_names_is_dropped_when_the_state_is_too_big(self):
+        payload = self.stale_tip_state()
+        self.assertGreater(len(json.dumps(payload, separators=(",", ":"))), poll._MAX_BODY)
+        _save_state(self.path, payload)
+        self.assertLessEqual(self.path.stat().st_size, poll._MAX_BODY)
+        loaded = _load_state(self.path, REPO)
+        kept = {meta["status_sha"] for meta in loaded["completed"].values()}
+        # The open pull request (head, base, merge), the default branch tip and
+        # the unretired submission keep their records; stale branch tips do not.
+        self.assertEqual(kept, {commit(n) for n in range(5)})
+        # The tips themselves stay: they are how a pass knows it has seen a push.
+        self.assertEqual(len(loaded["tips"]), len(payload["tips"]))
+
+    def test_a_state_under_the_cap_keeps_records_that_only_a_branch_tip_names(self):
+        completed = {f"poll-{n:064x}": entry(n) for n in range(50)}
+        tips = {f"refs/heads/branch-{n}": commit(n) for n in range(50)}
+        _save_state(self.path, state(completed, tips=tips, default_branch="main"))
+        self.assertEqual(len(_load_state(self.path, REPO)["completed"]), 50)
+
     def test_pruning_changes_the_dict_the_pass_already_holds(self):
         payload = self.over_cap_completed(live=3)
         held = payload["completed"]
