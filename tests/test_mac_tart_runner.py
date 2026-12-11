@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: MIT
 
 from pathlib import Path
+import json
 import runpy
+import shutil
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -388,3 +391,87 @@ class PullFlowTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+HOOK = ROOT / "deploy/mac-tart-runner/job-started-hook.sh"
+
+
+def run_hook(event, payload, repo="o/r", tmp=None, path="/usr/bin:/bin:/usr/sbin:/sbin"):
+    env = {"PATH": path, "GITHUB_EVENT_NAME": event}
+    if repo is not None:
+        env["GITHUB_REPOSITORY"] = repo
+    if payload is not None:
+        f = Path(tmp) / "event.json"
+        f.write_text(json.dumps(payload))
+        env["GITHUB_EVENT_PATH"] = str(f)
+    return subprocess.run(["/bin/sh", str(HOOK)], env=env, capture_output=True, text=True)
+
+
+def pr(head):
+    return {"pull_request": {"head": {"repo": head and {"full_name": head}}}}
+
+
+class JobStartedHookTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp)
+
+    def hook(self, event, payload, repo="o/r", path="/usr/bin:/bin:/usr/sbin:/sbin"):
+        return run_hook(event, payload, repo, self.tmp, path)
+
+    def test_without_plutil_the_python_fallback_decides_the_same_way(self):
+        # A PATH with only python3 and the shell's basics, no plutil.
+        bindir = Path(self.tmp) / "bin"
+        bindir.mkdir()
+        for tool in ("python3", "tr", "printf"):
+            found = shutil.which(tool)
+            if found:
+                (bindir / tool).symlink_to(found)
+        path = f"{bindir}:/bin"
+        self.assertEqual(self.hook("pull_request", pr("someone/r"), path=path).returncode, 1)
+        self.assertEqual(self.hook("pull_request", pr("o/r"), path=path).returncode, 0)
+
+    def test_pull_request_from_a_fork_is_refused(self):
+        r = self.hook("pull_request", pr("someone/r"))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("someone/r", r.stderr)
+
+    def test_pull_request_from_the_same_repository_runs(self):
+        self.assertEqual(self.hook("pull_request", pr("o/r")).returncode, 0)
+
+    def test_repository_names_compare_without_case(self):
+        self.assertEqual(self.hook("pull_request", pr("O/R")).returncode, 0)
+
+    def test_pull_request_whose_head_repository_is_gone_is_refused(self):
+        self.assertEqual(self.hook("pull_request", pr(None)).returncode, 1)
+
+    def test_pull_request_without_a_readable_event_file_is_refused(self):
+        self.assertEqual(self.hook("pull_request", None).returncode, 1)
+
+    def test_other_pull_request_events_are_checked_too(self):
+        for event in ("pull_request_review", "pull_request_review_comment", "pull_request_target"):
+            self.assertEqual(self.hook(event, pr("someone/r")).returncode, 1, event)
+
+    def test_events_that_are_not_pull_requests_run(self):
+        for event in ("push", "schedule", "workflow_dispatch"):
+            self.assertEqual(self.hook(event, {"ref": "refs/heads/main"}).returncode, 0, event)
+
+    def test_the_repository_comes_from_the_event_file_when_the_variable_is_missing(self):
+        payload = {**pr("someone/r"), "repository": {"full_name": "someone/r"}}
+        self.assertEqual(self.hook("pull_request", payload, repo=None).returncode, 0)
+        payload = {**pr("someone/r"), "repository": {"full_name": "o/r"}}
+        self.assertEqual(self.hook("pull_request", payload, repo=None).returncode, 1)
+
+
+class HookWiringTests(unittest.TestCase):
+    def test_the_runner_starts_with_the_hook_that_was_installed(self):
+        install, start = M["INSTALL_HOOK"], M["START_RUNNER"]
+        self.assertIn("$HOME/hooks/job-started.sh", install)
+        self.assertIn('ACTIONS_RUNNER_HOOK_JOB_STARTED="$HOME/hooks/job-started.sh"', start)
+        self.assertTrue(
+            start.index("ACTIONS_RUNNER_HOOK_JOB_STARTED") < start.index("exec ./run.sh")
+        )
+
+    def test_the_hook_file_is_next_to_the_poller(self):
+        self.assertEqual(Path(M["HOOK_FILE"]), HOOK)
+        self.assertTrue(HOOK.is_file())

@@ -96,11 +96,24 @@ A job already queued for the Mac when the Mac goes away stays queued. A
 scheduled workflow in the repository re-runs such a job after 20 minutes if
 the heartbeat is stale, and the re-run goes to GitHub-hosted.
 
+## Fork pull requests
+
+Every VM gets `job-started-hook.sh` and starts its runner with
+`ACTIONS_RUNNER_HOOK_JOB_STARTED` pointing at it. The runner calls it before
+the first step of a job. For a pull request event it reads the event file the
+runner wrote and fails the job unless the head repository is the repository
+being served; a missing event file or a deleted head repository also fails.
+Other events (push, schedule, manual run) are not affected. A runner takes any
+queued job with its label, so this is what keeps a fork's job from running on
+the Mac when it is assigned to a VM that was started for another job. The hook
+file must sit next to `mac-tart-runner.py`; a poller without it starts no VM.
+Keep outside pull requests blocked at repository level as well.
+
 ## Install
 
 ```sh
 mkdir -p /path/to/mac-ci/cache
-cp mac-tart-runner.py /path/to/mac-ci/
+cp mac-tart-runner.py job-started-hook.sh /path/to/mac-ci/
 # download actions-runner-osx-arm64-<version>.tar.gz from the actions/runner releases into cache/
 cp com.moonbase2090.mac-ci.plist.example ~/Library/LaunchAgents/com.moonbase2090.mac-ci.plist
 # edit the paths, then:
