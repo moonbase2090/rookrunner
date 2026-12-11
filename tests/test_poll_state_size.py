@@ -98,6 +98,42 @@ class StateSizeTest(unittest.TestCase):
         # The tips themselves stay: they are how a pass knows it has seen a push.
         self.assertEqual(len(loaded["tips"]), len(payload["tips"]))
 
+    def test_the_newest_records_of_each_context_and_ref_survive_a_trim(self):
+        payload = self.stale_tip_state()
+        completed = payload["completed"]
+        # Ten numbered records for two refs of one context and for another context.
+        groups = [
+            ("ci/test", "refs/heads/a"),
+            ("ci/test", "refs/heads/b"),
+            ("ci/other", "refs/heads/a"),
+        ]
+        keys = {}
+        for g, (context, ref) in enumerate(groups):
+            for n in range(10):
+                key = f"poll-tail-{g}-{n:02d}"
+                number = 900000 + g * 10 + n
+                completed[key] = {
+                    "context": context,
+                    "ref": ref,
+                    "status_sha": commit(number),
+                    "tested_commit": commit(number),
+                    "seq": n + 1,
+                }
+                keys[(g, n)] = key
+        _save_state(self.path, payload)
+        kept = set(_load_state(self.path, REPO)["completed"])
+        newest = {keys[(g, n)] for g in range(3) for n in (7, 8, 9)}
+        older = {keys[(g, n)] for g in range(3) for n in range(7)}
+        self.assertTrue(newest <= kept)
+        self.assertFalse(older & kept)
+
+    def test_a_record_without_a_sequence_number_is_not_in_the_tail(self):
+        completed = {
+            "poll-old": {"context": "ci/test", "ref": "refs/heads/a", **entry(1)},
+            "poll-new": {"context": "ci/test", "ref": "refs/heads/a", "seq": 1, **entry(2)},
+        }
+        self.assertEqual(poll._newest_records(completed), {"poll-new"})
+
     def test_a_state_under_the_cap_keeps_records_that_only_a_branch_tip_names(self):
         completed = {f"poll-{n:064x}": entry(n) for n in range(50)}
         tips = {f"refs/heads/branch-{n}": commit(n) for n in range(50)}

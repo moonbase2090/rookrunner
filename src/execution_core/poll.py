@@ -3404,6 +3404,7 @@ class Pass:
                     **self._retry_metadata(key),
                     "host": self.ssh_host,
                     "event": event_name,
+                    "ref": ref,
                     "tested_commit": tested,
                     "status_sha": status_sha,
                     "context": context,
@@ -3440,6 +3441,7 @@ class Pass:
                             "key": key,
                             **self._retry_metadata(key),
                             "event": event_name,
+                            "ref": ref,
                             "tested_commit": tested,
                             "status_sha": status_sha,
                             "context": context,
@@ -3470,6 +3472,7 @@ class Pass:
                     **self._retry_metadata(key),
                     "run_id": submitted["run_id"],
                     "event": event_name,
+                    "ref": ref,
                     "tested_commit": tested,
                     "status_sha": status_sha,
                     "context": context,
@@ -3891,6 +3894,7 @@ class Pass:
                     **self._retry_metadata(key),
                     "host": place["name"],
                     "event": event_name,
+                    "ref": ref,
                     "tested_commit": tested,
                     "status_sha": status_sha,
                     "context": context,
@@ -4123,6 +4127,7 @@ class Pass:
             "retry_base",
             "retry_attempt",
             "context",
+            "ref",
             "tested_commit",
             "superseded",
             "abandoned",
@@ -4136,6 +4141,7 @@ class Pass:
             else {}
         )
         retired["state"] = "abandoned" if entry.get("abandoned") is True else "retired"
+        retired["seq"] = _next_sequence(self.completed)
         self.completed[key] = retired
         self.state["submissions"] = [
             item for item in self.state["submissions"] if item is not entry
@@ -4426,6 +4432,39 @@ def _load_state(path, repository):
 _COMMIT = re.compile(r"[0-9a-f]{40}")
 
 
+COMPLETED_TAIL = 3
+
+
+def _next_sequence(completed):
+    """The number that orders a record retired now after every record kept."""
+
+    return 1 + max(
+        (
+            meta["seq"]
+            for meta in completed.values()
+            if isinstance(meta, dict) and type(meta.get("seq")) is int
+        ),
+        default=0,
+    )
+
+
+def _newest_records(completed):
+    """Keys of the newest ``COMPLETED_TAIL`` records per context and ref.
+
+    A record from before records were numbered has no ``seq`` and has no place
+    in the tail. One without a ref (a retired run whose claim did not note it)
+    is grouped by its context alone.
+    """
+
+    groups = {}
+    for key, meta in completed.items():
+        if isinstance(meta, dict) and type(meta.get("seq")) is int:
+            groups.setdefault((meta.get("context"), meta.get("ref")), []).append((meta["seq"], key))
+    return {
+        key for rows in groups.values() for _, key in sorted(rows, reverse=True)[:COMPLETED_TAIL]
+    }
+
+
 def _anchored_commits(payload):
     """Commits whose completed record a later pass can still need.
 
@@ -4460,7 +4499,8 @@ def _fit_state(payload):
     that size fails every later pass, so shrink it first, in two steps and only
     as far as needed. First drop the completed record of a commit that nothing
     in the state names. If that is not enough, keep only the completed records
-    of commits a later pass can still need (see ``_anchored_commits``); branch
+    of commits a later pass can still need (see ``_anchored_commits``) and the
+    newest few records of each context and ref (see ``_newest_records``); branch
     tips and statuses naming a commit no longer keep its record, which is most
     of a busy repository's file. If that is not enough, raise before writing
     so the last readable state stays in place.
@@ -4475,27 +4515,32 @@ def _fit_state(payload):
         for name, value in payload.items():
             if name != "completed":
                 live.update(_COMMIT.findall(canonical(value)))
-        _drop_completed(completed, live)
+        tail = _newest_records(completed)
+        _drop_completed(completed, live, tail)
         blob = (canonical(payload) + "\n").encode()
         if len(blob) > _MAX_BODY:
-            _drop_completed(completed, _anchored_commits(payload))
+            _drop_completed(completed, _anchored_commits(payload), tail)
             blob = (canonical(payload) + "\n").encode()
     if len(blob) > _MAX_BODY:
         raise PollError("STATE_INVALID", "poll state is over the size limit")
     return blob
 
 
-def _drop_completed(completed, keep):
+def _drop_completed(completed, keep, tail=frozenset()):
     """Drop, in place, the completed records whose commits are not in ``keep``.
 
-    In place because the running pass holds this same dict.
+    A key in ``tail`` stays whatever its commit. In place because the running
+    pass holds this same dict.
     """
 
     for key in [
         key
         for key, meta in completed.items()
-        if not isinstance(meta, dict)
-        or (meta.get("status_sha") not in keep and meta.get("tested_commit") not in keep)
+        if key not in tail
+        and (
+            not isinstance(meta, dict)
+            or (meta.get("status_sha") not in keep and meta.get("tested_commit") not in keep)
+        )
     ]:
         del completed[key]
 

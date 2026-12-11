@@ -487,6 +487,26 @@ class StaleClaimTests(unittest.TestCase):
         saved = {"head": "h", "base": "b", "merge": "m", "action": "opened"}
         self.assertEqual(poll_module._pull_activity(saved), "synchronize")
 
+    def test_a_retired_record_carries_the_ref_and_the_next_sequence_number(self):
+        now = datetime(2026, 11, 28, 12, 0, tzinfo=UTC)
+        first = self._claim("a", event="push", context="ci/a", ref="refs/heads/x", run_id="r1")
+        second = self._claim("b", event="push", context="ci/a", ref="refs/heads/x", run_id="r2")
+        with tempfile.TemporaryDirectory() as directory:
+            passed = self._pass(directory, [first, second], now)
+            passed.completed = passed.state["completed"]
+            passed._retire_submission(second)
+            passed._retire_submission(first)
+            records = passed.state["completed"]
+            self.assertEqual(
+                [
+                    (records[key]["seq"], records[key]["ref"])
+                    for key in (second["key"], first["key"])
+                ],
+                [(1, "refs/heads/x"), (2, "refs/heads/x")],
+            )
+            saved = json.loads((Path(directory) / "poll.json").read_text())
+            self.assertEqual(saved["completed"][first["key"]]["seq"], 2)
+
     def test_a_young_claim_keeps_its_pull_request_and_tip(self):
         now = datetime(2026, 11, 28, 12, 0, tzinfo=UTC)
         young = (now - timedelta(seconds=poll_module.CLAIM_STALE_SECONDS - 1)).isoformat()
