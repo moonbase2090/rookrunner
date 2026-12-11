@@ -18,6 +18,12 @@ This file does not reconstruct earlier milestones.
   `log_archive` in `worker.describe`. Retention is the bucket's lifecycle
   rule. Without these flags nothing leaves the host and `worker.describe`
   reports the archive as unconfigured. See `docs/design/log-archive.md`.
+- `deploy/mac-tart-runner` runs macOS CI jobs on a Mac, one job per fresh
+  Tart VM that is deleted when the job ends. It uses single-use runners scoped
+  to one repository, keeps a VM slot free for other work, and sends jobs back
+  to GitHub-hosted runners while it is stopped. A busy fallback leaves a run
+  with an active job alone, requires the hosted switch to succeed, and re-runs
+  the whole run so its routing job can select GitHub-hosted.
 - A completed poll record now carries a sequence number and the ref it ran for.
   When the poll state is too big and is trimmed to what a later pass can still
   need, it also keeps the newest three records of each context and ref, so a
