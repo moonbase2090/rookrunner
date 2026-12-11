@@ -13,6 +13,11 @@ This file does not reconstruct earlier milestones.
   retry still finds its base after the branch moved on. If those records alone
   do not fit, the oldest of them go first, so a save always fits or fails as
   before. Records from before the numbers have none and are trimmed as before.
+- Regression tests cover a stored plan whose upload step holds a `retention-days`
+  of 0, 91 or an empty value, `compression-level`, or another unknown input:
+  the executor does not accept it. The owned-upload design now says an omitted
+  `retention-days` is accepted, while an explicit zero or an expression that
+  resolves to an empty string fails the 1 to 90 requirement.
 - A job waiting for capacity is dropped when nothing needs it to run: its pull
   request is no longer in the complete open list, its branch is no longer in
   the complete branch list, or, for a pull request, a newer waiting job for the

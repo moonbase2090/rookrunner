@@ -413,6 +413,26 @@ class PlanUploadTests(unittest.TestCase):
                 self.assertEqual(error.kind, "CAPABILITY_UNSUPPORTED")
                 self.assertEqual(error.field, f"permissions.{scope}")
 
+    def test_stored_plan_with_a_bad_or_unknown_upload_input_is_not_accepted(self):
+        for key, value, message in (
+            ("retention-days", "91", "retention-days must be an integer from 1 to 90"),
+            ("retention-days", "0", "retention-days must be an integer from 1 to 90"),
+            ("retention-days", "", "retention-days must be an integer from 1 to 90"),
+            ("compression-level", "9", "with.compression-level"),
+            ("not-an-input", "x", "with.not-an-input"),
+        ):
+            with self.subTest(key=key, value=value):
+                plan = self.plan(_workflow(UPLOAD, "          path: coverage.txt\n"))
+                plan["jobs"][0]["steps"][0]["with"][key] = value
+                with self.assertRaises(RunError) as raised:
+                    _plan_parts(plan)
+                self.assertIn(message, str(raised.exception))
+
+    def test_stored_plan_without_retention_is_accepted(self):
+        plan = self.plan(_workflow(UPLOAD, "          path: coverage.txt\n"))
+        self.assertNotIn("retention-days", plan["jobs"][0]["steps"][0]["with"])
+        _plan_parts(plan)
+
     def test_version_11_plan_is_not_migrated(self):
         plan = self.plan(_workflow(UPLOAD, "          path: coverage.txt\n"))
         plan["capability_version"] = 11
@@ -456,7 +476,12 @@ class RunUploadTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             workspace = Path(directory)
             (workspace / "app.txt").write_text("build")
-            for days, status in (("90", "succeeded"), ("91", "failed")):
+            for days, status in (
+                ("90", "succeeded"),
+                ("91", "failed"),
+                ("0", "failed"),
+                ("", "failed"),
+            ):
                 book = UploadBook()
                 expression = "${{ '" + days + "' }}"
                 step = self.files_step(path="app.txt", **{"retention-days": expression})
