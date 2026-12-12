@@ -41,6 +41,7 @@ BUSY_FALLBACK = os.environ.get("MAC_CI_BUSY_FALLBACK", "0") == "1"
 HOSTED_WAIT_S = int(os.environ.get("MAC_CI_HOSTED_WAIT_S", "300"))
 FALLBACK_WAIT_S = int(os.environ.get("MAC_CI_FALLBACK_WAIT_S", "600"))
 ROUTE_JOB = "route-macos"
+HEAD_TTL_S = 120  # how long a pull request's head commit is trusted before it is read again
 # The job-started hook that refuses fork pull requests. It is copied into every
 # VM before the runner starts; a VM that cannot take it is not used.
 HOOK_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "job-started-hook.sh")
@@ -245,6 +246,8 @@ class JobScanner:
         self.gh = gh or gh_json
         self.seen = {}  # run id -> (updated_at, [queued job ids])
         self.hosted = {}  # run id -> [(job id, created_at, run id)] queued on hosted macOS
+        self.pr_of = {}  # run id -> (pull request number, head sha) for pull_request runs
+        self.pr_heads = {}  # (repo, pull request number) -> (head sha, time read)
 
     def queued_hosted(self, repo):
         self.queued(repo)
@@ -260,6 +263,9 @@ class JobScanner:
                 if not from_this_repo(wr, repo):
                     continue
                 live.add(wr["id"])
+                prs = wr.get("pull_requests") or []
+                if wr.get("event") == "pull_request" and prs and wr.get("head_sha"):
+                    self.pr_of[wr["id"]] = (prs[0]["number"], wr["head_sha"])
                 cached = self.seen.get(wr["id"])
                 if cached and cached[0] == wr["updated_at"]:
                     out += cached[1]
@@ -288,6 +294,35 @@ class JobScanner:
             if rid not in live:
                 del self.seen[rid]
                 self.hosted.pop(rid, None)
+                self.pr_of.pop(rid, None)
+        return out
+
+    def superseded(self, repo, now=None):
+        """Run ids of pull request runs that still wait for the Mac although a newer
+        commit has been pushed to the pull request. Nobody needs their result, and a
+        runner takes whatever queued job GitHub offers it, so the only way to keep it
+        from using the slot is to cancel the run. A pull request whose head cannot be
+        read is left alone."""
+        now = time.time() if now is None else now
+        out = []
+        for rid, (number, sha) in self.pr_of.items():
+            if not self.seen.get(rid, (None, []))[1]:
+                continue  # nothing of this run is queued for the Mac
+            key = (repo, number)
+            known = self.pr_heads.get(key)
+            if known and known[0] == sha and now - known[1] <= HEAD_TTL_S:
+                continue  # the run is for the head we read a moment ago
+            # A different head is read again before anything is cancelled, so a
+            # push that landed since the last read is never taken for a stale run.
+            try:
+                pr = self.gh(f"repos/{repo}/pulls/{number}")
+            except Exception:
+                continue
+            if pr.get("state") != "open" or not (pr.get("head") or {}).get("sha"):
+                continue
+            self.pr_heads[key] = (pr["head"]["sha"], now)
+            if pr["head"]["sha"] != sha:
+                out.append(rid)
         return out
 
 
@@ -670,10 +705,29 @@ class Poller:
             if line:
                 log(f"{repo}: {line}")
 
+    def cancel_superseded(self, repo):
+        """Cancels superseded runs. Returns the ids of their queued jobs, so the
+        caller does not start a VM for them."""
+        dropped = set()
+        for rid in self.scanner.superseded(repo):
+            r = run(
+                ["gh", "api", "-X", "POST", f"repos/{repo}/actions/runs/{rid}/cancel"], timeout=60
+            )
+            if r.returncode:
+                log(f"{repo}: cancel of superseded run {rid} failed: {r.stderr.strip()[:200]}")
+            else:
+                log(f"{repo}: cancelled run {rid}, its pull request has a newer commit")
+                dropped.update(j[0] for j in self.scanner.seen.get(rid, (None, []))[1])
+                self.scanner.seen.pop(rid, None)
+                self.scanner.pr_of.pop(rid, None)
+        return dropped
+
     def poll_once(self):
         self.heartbeat()
         for repo in REPOS:
             queued = self.scanner.queued(repo)
+            dropped = self.cancel_superseded(repo)
+            queued = [q for q in queued if q[0] not in dropped]
             with self.lock:
                 active_vms = [dict(vm) for vm in self.active.values()]
                 n_active = len(self.active)
