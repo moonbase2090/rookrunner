@@ -7,11 +7,12 @@ This file does not reconstruct earlier milestones.
 
 ## [Unreleased]
 
+- Every Mac CI VM runs a job-started hook that fails a pull request job before
+  its first step when the head repository is not the repository being served
+  (a fork, or a deleted fork). The hook file is installed next to the poller.
 - The Mac CI poller ignores runs whose head repository is not the repository
   it serves when it decides whether to start a VM or move a hosted job, even if
-  the pull request edits the workflow file. It does not bind a started runner
-  to the job that caused it, so this does not by itself keep fork jobs off the
-  Mac; the repository must still block outside pull requests.
+  the pull request edits the workflow file.
 - The Mac CI poller serves several repositories, in the order of
   `MAC_CI_REPOS`. A macOS job that has waited 5 minutes for a GitHub-hosted
   runner is moved to the Mac, even while the Mac is busy, and queues behind

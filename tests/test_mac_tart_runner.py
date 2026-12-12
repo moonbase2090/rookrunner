@@ -1,9 +1,13 @@
 # SPDX-License-Identifier: MIT
 
 from pathlib import Path
+import json
 import runpy
+import shutil
 import subprocess
+import tempfile
 import unittest
+import unittest.mock
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -388,3 +392,163 @@ class PullFlowTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+HOOK = ROOT / "deploy/mac-tart-runner/job-started-hook.sh"
+
+
+def run_hook(
+    event, payload, repo="o/r", tmp=None, path="/usr/bin:/bin:/usr/sbin:/sbin", shell=None
+):
+    env = {"PATH": path, "GITHUB_EVENT_NAME": event}
+    if repo is not None:
+        env["GITHUB_REPOSITORY"] = repo
+    if payload is not None:
+        f = Path(tmp) / "event.json"
+        f.write_text(json.dumps(payload))
+        env["GITHUB_EVENT_PATH"] = str(f)
+    cmd = shell or ["/bin/sh"]
+    return subprocess.run([*cmd, str(HOOK)], env=env, capture_output=True, text=True)
+
+
+def pr(head):
+    return {"pull_request": {"head": {"repo": head and {"full_name": head}}}}
+
+
+class JobStartedHookTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp)
+
+    def hook(self, event, payload, repo="o/r", path="/usr/bin:/bin:/usr/sbin:/sbin"):
+        return run_hook(event, payload, repo, self.tmp, path)
+
+    def test_without_plutil_the_python_fallback_decides_the_same_way(self):
+        # A PATH with only python3 and the shell's basics, no plutil.
+        bindir = Path(self.tmp) / "bin"
+        bindir.mkdir()
+        for tool in ("python3", "tr", "printf"):
+            found = shutil.which(tool)
+            if found:
+                (bindir / tool).symlink_to(found)
+        path = f"{bindir}:/bin"
+        self.assertEqual(self.hook("pull_request", pr("someone/r"), path=path).returncode, 1)
+        self.assertEqual(self.hook("pull_request", pr("o/r"), path=path).returncode, 0)
+
+    def test_pull_request_from_a_fork_is_refused(self):
+        r = self.hook("pull_request", pr("someone/r"))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("someone/r", r.stderr)
+
+    def test_the_runner_runs_the_hook_with_bash_e_and_the_answer_is_the_same(self):
+        # The runner starts a hook as: bash --noprofile --norc -e -o pipefail <file>
+        shell = ["/bin/bash", "--noprofile", "--norc", "-e", "-o", "pipefail"]
+        for head, code in (("someone/r", 1), (None, 1), ("o/r", 0)):
+            r = run_hook("pull_request", pr(head), "o/r", self.tmp, shell=shell)
+            self.assertEqual(r.returncode, code, head)
+            if code:
+                self.assertIn("refusing", r.stderr, head)
+
+    def test_pull_request_from_the_same_repository_runs(self):
+        self.assertEqual(self.hook("pull_request", pr("o/r")).returncode, 0)
+
+    def test_repository_names_compare_without_case(self):
+        self.assertEqual(self.hook("pull_request", pr("O/R")).returncode, 0)
+
+    def test_pull_request_whose_head_repository_is_gone_is_refused(self):
+        self.assertEqual(self.hook("pull_request", pr(None)).returncode, 1)
+
+    def test_pull_request_without_a_readable_event_file_is_refused(self):
+        self.assertEqual(self.hook("pull_request", None).returncode, 1)
+
+    def test_other_pull_request_events_are_checked_too(self):
+        for event in ("pull_request_review", "pull_request_review_comment", "pull_request_target"):
+            self.assertEqual(self.hook(event, pr("someone/r")).returncode, 1, event)
+
+    def test_events_that_are_not_pull_requests_run(self):
+        for event in ("push", "schedule", "workflow_dispatch"):
+            self.assertEqual(self.hook(event, {"ref": "refs/heads/main"}).returncode, 0, event)
+
+    def test_the_repository_comes_from_the_event_file_when_the_variable_is_missing(self):
+        payload = {**pr("someone/r"), "repository": {"full_name": "someone/r"}}
+        self.assertEqual(self.hook("pull_request", payload, repo=None).returncode, 0)
+        payload = {**pr("someone/r"), "repository": {"full_name": "o/r"}}
+        self.assertEqual(self.hook("pull_request", payload, repo=None).returncode, 1)
+
+
+class FakeProc:
+    def __init__(self, args, alive):
+        self.args, self.alive = args, alive
+        self.stdin = unittest.mock.MagicMock()
+        self.stdout = []
+
+    def poll(self):
+        return None if self.alive else 0
+
+    def terminate(self):
+        self.alive = False
+
+
+class ServeHookTests(unittest.TestCase):
+    """Runs Poller.serve with the tart, guest and GitHub calls replaced, and looks at
+    what it hands to the VM: the files it copies in and the command that starts the runner."""
+
+    def serve(self, install_fails=False):
+        guests, popens = [], []
+
+        def fake_guest(name, script, **kw):
+            stdin = kw.get("stdin")
+            data = stdin.read() if hasattr(stdin, "read") else None
+            guests.append((script, data))
+            code = 1 if install_fails and "job-started.sh" in script else 0
+            return subprocess.CompletedProcess([], code, stdout="", stderr="no")
+
+        def fake_popen(args, **kw):
+            popens.append(args)
+            # the VM process stays up while it boots; the runner process ends at once
+            return FakeProc(args, alive=args[:2] == ["tart", "run"])
+
+        tgz = Path(tempfile.mkdtemp()) / "runner.tgz"
+        tgz.write_bytes(b"runner")
+        self.addCleanup(shutil.rmtree, tgz.parent)
+        ok = subprocess.CompletedProcess([], 0, stdout="", stderr="")
+        patches = {
+            "run": lambda *a, **k: ok,
+            "guest": fake_guest,
+            "gh_json": lambda *a, **k: {"encoded_jit_config": "CFG"},
+            "remove_runner": lambda *a: None,
+            "delete_vm": lambda *a: None,
+            "log": lambda *a: None,
+        }
+        # run_path hands back a copy of the module's globals; the poller's own
+        # functions look names up in these, so replace them here.
+        live = M["Poller"].serve.__globals__
+        saved = {k: live[k] for k in patches}
+        live.update(patches)
+        self.addCleanup(live.update, saved)
+        with unittest.mock.patch.object(live["subprocess"], "Popen", fake_popen):
+            M["Poller"](str(tgz)).serve("o/r", "ci-mac-20261211000000-1")
+        return guests, popens
+
+    def runner_start(self, popens):
+        starts = [p for p in popens if p[:2] == ["tart", "exec"]]
+        return starts[0][-1] if starts else None
+
+    def test_the_hook_file_is_copied_in_and_the_runner_starts_with_it(self):
+        guests, popens = self.serve()
+        installs = [(sc, d) for sc, d in guests if "job-started.sh" in sc]
+        self.assertEqual(len(installs), 1)
+        self.assertEqual(installs[0][1], HOOK.read_bytes())
+        start = self.runner_start(popens)
+        self.assertIn('ACTIONS_RUNNER_HOOK_JOB_STARTED="$HOME/hooks/job-started.sh"', start)
+        self.assertLess(start.index("ACTIONS_RUNNER_HOOK_JOB_STARTED"), start.index("run.sh"))
+        # the file the runner is told to call is the file that was written
+        self.assertIn("cat > $HOME/hooks/job-started.sh", installs[0][0])
+
+    def test_no_runner_starts_when_the_hook_cannot_be_installed(self):
+        _guests, popens = self.serve(install_fails=True)
+        self.assertIsNone(self.runner_start(popens))
+
+    def test_the_hook_file_is_next_to_the_poller(self):
+        self.assertEqual(Path(M["HOOK_FILE"]), HOOK)
+        self.assertTrue(HOOK.is_file())

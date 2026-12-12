@@ -41,6 +41,18 @@ BUSY_FALLBACK = os.environ.get("MAC_CI_BUSY_FALLBACK", "0") == "1"
 HOSTED_WAIT_S = int(os.environ.get("MAC_CI_HOSTED_WAIT_S", "300"))
 FALLBACK_WAIT_S = int(os.environ.get("MAC_CI_FALLBACK_WAIT_S", "600"))
 ROUTE_JOB = "route-macos"
+# The job-started hook that refuses fork pull requests. It is copied into every
+# VM before the runner starts; a VM that cannot take it is not used.
+HOOK_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "job-started-hook.sh")
+HOOK_DIR = "$HOME/hooks"
+INSTALL_HOOK = (
+    f"mkdir -p {HOOK_DIR} && cat > {HOOK_DIR}/job-started.sh && chmod 755 {HOOK_DIR}/job-started.sh"
+)
+START_RUNNER = (
+    "read -r J; cd ~/runner && "
+    f'ACTIONS_RUNNER_HOOK_JOB_STARTED="{HOOK_DIR}/job-started.sh" '
+    'exec ./run.sh --jitconfig "$J"'
+)
 NAME_RE = re.compile(r"^ci-mac-\d{14}-\d+$")
 POLL_S = int(os.environ.get("MAC_CI_POLL_S", "30"))
 REAP_EVERY = 10  # polls
@@ -349,6 +361,10 @@ class Poller:
                 )
             if r.returncode:
                 raise RuntimeError(f"runner copy failed: {r.stderr[:200]!r}")
+            with open(HOOK_FILE, "rb") as f:
+                r = guest(name, INSTALL_HOOK, stdin=f, capture_output=True, timeout=60)
+            if r.returncode:
+                raise RuntimeError(f"hook install failed: {r.stderr[:200]!r}")
             jit = gh_json(
                 f"repos/{repo}/actions/runners/generate-jitconfig",
                 method="POST",
@@ -369,7 +385,7 @@ class Poller:
                     name,
                     "/bin/sh",
                     "-c",
-                    'read -r J; cd ~/runner && exec ./run.sh --jitconfig "$J"',
+                    START_RUNNER,
                 ],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,

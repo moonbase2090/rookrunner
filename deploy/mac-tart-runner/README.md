@@ -57,12 +57,9 @@ what keeps them off the Mac, because a fork's pull request runs the fork's own
 workflow file. The poller adds a check a fork cannot edit: it ignores every run
 whose head repository is not the repository it serves, so such a run does not
 make it start a VM and does not make it move a hosted job to the Mac. This
-limits what the poller starts. It does not decide which job a started runner
-takes: a runner registered for the repository takes any queued job with the
-label, so a fork's job queued at the same moment could still be assigned to a
-VM started for another job. Do not treat the Mac as closed to forks until
-assignment is bound to the job; the repository must also keep outside pull
-requests blocked (for example the collaborators-only interaction limit).
+limits what the poller starts. A started runner still takes any queued job
+with its label, so the job-started hook described under "Fork pull requests"
+below is what refuses a fork's job on the VM itself.
 
 The poller sets the repository variable `MAC_CI_RUNNER` to `tart` when it
 starts and to `hosted` when it stops cleanly, so new runs go back to
@@ -96,11 +93,24 @@ A job already queued for the Mac when the Mac goes away stays queued. A
 scheduled workflow in the repository re-runs such a job after 20 minutes if
 the heartbeat is stale, and the re-run goes to GitHub-hosted.
 
+## Fork pull requests
+
+Every VM gets `job-started-hook.sh` and starts its runner with
+`ACTIONS_RUNNER_HOOK_JOB_STARTED` pointing at it. The runner calls it before
+the first step of a job. For a pull request event it reads the event file the
+runner wrote and fails the job unless the head repository is the repository
+being served; a missing event file or a deleted head repository also fails.
+Other events (push, schedule, manual run) are not affected. A runner takes any
+queued job with its label, so this is what keeps a fork's job from running on
+the Mac when it is assigned to a VM that was started for another job. The hook
+file must sit next to `mac-tart-runner.py`; a poller without it starts no VM.
+Keep outside pull requests blocked at repository level as well.
+
 ## Install
 
 ```sh
 mkdir -p /path/to/mac-ci/cache
-cp mac-tart-runner.py /path/to/mac-ci/
+cp mac-tart-runner.py job-started-hook.sh /path/to/mac-ci/
 # download actions-runner-osx-arm64-<version>.tar.gz from the actions/runner releases into cache/
 cp com.moonbase2090.mac-ci.plist.example ~/Library/LaunchAgents/com.moonbase2090.mac-ci.plist
 # edit the paths, then:
