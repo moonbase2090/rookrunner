@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import unittest.mock
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -475,14 +476,78 @@ class JobStartedHookTests(unittest.TestCase):
         self.assertEqual(self.hook("pull_request", payload, repo=None).returncode, 1)
 
 
-class HookWiringTests(unittest.TestCase):
-    def test_the_runner_starts_with_the_hook_that_was_installed(self):
-        install, start = M["INSTALL_HOOK"], M["START_RUNNER"]
-        self.assertIn("$HOME/hooks/job-started.sh", install)
+class FakeProc:
+    def __init__(self, args, alive):
+        self.args, self.alive = args, alive
+        self.stdin = unittest.mock.MagicMock()
+        self.stdout = []
+
+    def poll(self):
+        return None if self.alive else 0
+
+    def terminate(self):
+        self.alive = False
+
+
+class ServeHookTests(unittest.TestCase):
+    """Runs Poller.serve with the tart, guest and GitHub calls replaced, and looks at
+    what it hands to the VM: the files it copies in and the command that starts the runner."""
+
+    def serve(self, install_fails=False):
+        guests, popens = [], []
+
+        def fake_guest(name, script, **kw):
+            stdin = kw.get("stdin")
+            data = stdin.read() if hasattr(stdin, "read") else None
+            guests.append((script, data))
+            code = 1 if install_fails and "job-started.sh" in script else 0
+            return subprocess.CompletedProcess([], code, stdout="", stderr="no")
+
+        def fake_popen(args, **kw):
+            popens.append(args)
+            # the VM process stays up while it boots; the runner process ends at once
+            return FakeProc(args, alive=args[:2] == ["tart", "run"])
+
+        tgz = Path(tempfile.mkdtemp()) / "runner.tgz"
+        tgz.write_bytes(b"runner")
+        self.addCleanup(shutil.rmtree, tgz.parent)
+        ok = subprocess.CompletedProcess([], 0, stdout="", stderr="")
+        patches = {
+            "run": lambda *a, **k: ok,
+            "guest": fake_guest,
+            "gh_json": lambda *a, **k: {"encoded_jit_config": "CFG"},
+            "remove_runner": lambda *a: None,
+            "delete_vm": lambda *a: None,
+            "log": lambda *a: None,
+        }
+        # run_path hands back a copy of the module's globals; the poller's own
+        # functions look names up in these, so replace them here.
+        live = M["Poller"].serve.__globals__
+        saved = {k: live[k] for k in patches}
+        live.update(patches)
+        self.addCleanup(live.update, saved)
+        with unittest.mock.patch.object(live["subprocess"], "Popen", fake_popen):
+            M["Poller"](str(tgz)).serve("o/r", "ci-mac-20261211000000-1")
+        return guests, popens
+
+    def runner_start(self, popens):
+        starts = [p for p in popens if p[:2] == ["tart", "exec"]]
+        return starts[0][-1] if starts else None
+
+    def test_the_hook_file_is_copied_in_and_the_runner_starts_with_it(self):
+        guests, popens = self.serve()
+        installs = [(sc, d) for sc, d in guests if "job-started.sh" in sc]
+        self.assertEqual(len(installs), 1)
+        self.assertEqual(installs[0][1], HOOK.read_bytes())
+        start = self.runner_start(popens)
         self.assertIn('ACTIONS_RUNNER_HOOK_JOB_STARTED="$HOME/hooks/job-started.sh"', start)
-        self.assertTrue(
-            start.index("ACTIONS_RUNNER_HOOK_JOB_STARTED") < start.index("exec ./run.sh")
-        )
+        self.assertLess(start.index("ACTIONS_RUNNER_HOOK_JOB_STARTED"), start.index("run.sh"))
+        # the file the runner is told to call is the file that was written
+        self.assertIn("cat > $HOME/hooks/job-started.sh", installs[0][0])
+
+    def test_no_runner_starts_when_the_hook_cannot_be_installed(self):
+        _guests, popens = self.serve(install_fails=True)
+        self.assertIsNone(self.runner_start(popens))
 
     def test_the_hook_file_is_next_to_the_poller(self):
         self.assertEqual(Path(M["HOOK_FILE"]), HOOK)
