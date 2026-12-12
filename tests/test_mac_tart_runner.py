@@ -88,11 +88,16 @@ class CountTests(unittest.TestCase):
 
 
 class FakeGh:
-    def __init__(self, runs, jobs):
-        self.runs, self.jobs, self.calls = runs, jobs, []
+    def __init__(self, runs, jobs, pulls=None):
+        self.runs, self.jobs, self.pulls, self.calls = runs, jobs, pulls or {}, []
 
     def __call__(self, path, method="GET", fields=None):
         self.calls.append(path)
+        if "/pulls/" in path:
+            number = int(path.rsplit("/", 1)[1])
+            if number not in self.pulls:
+                raise RuntimeError("not found")
+            return self.pulls[number]
         if "/jobs?" in path:
             rid = int(path.split("/runs/")[1].split("/")[0])
             return {"jobs": self.jobs[rid]}
@@ -111,6 +116,67 @@ def job(jid, status="queued", labels=None):
         "labels": labels if labels is not None else [LABEL],
         "created_at": "2026-12-11T19:00:00Z",
     }
+
+
+def pr_run(rid, sha, number=5, event="pull_request"):
+    return {
+        "id": rid,
+        "updated_at": "t1",
+        "head_sha": sha,
+        "event": event,
+        "head_repository": {"full_name": "o/r"},
+        "pull_requests": [{"number": number}] if event == "pull_request" else [],
+    }
+
+
+def pull(sha, state="open"):
+    return {"state": state, "head": {"sha": sha}}
+
+
+class SupersededTests(unittest.TestCase):
+    def scan(self, runs, pulls, jobs=None):
+        gh = FakeGh({"queued": runs}, jobs or {r["id"]: [job(r["id"] * 10)] for r in runs}, pulls)
+        sc = JobScanner(gh)
+        sc.queued("o/r")
+        return sc, gh
+
+    def test_a_run_for_an_older_commit_of_a_pull_request_is_superseded(self):
+        sc, _ = self.scan([pr_run(7, "old"), pr_run(8, "new")], {5: pull("new")})
+        self.assertEqual(sc.superseded("o/r"), [7])
+
+    def test_the_current_head_is_kept(self):
+        sc, _ = self.scan([pr_run(8, "new")], {5: pull("new")})
+        self.assertEqual(sc.superseded("o/r"), [])
+
+    def test_a_push_that_landed_since_the_last_read_is_not_taken_for_a_stale_run(self):
+        sc, gh = self.scan([pr_run(7, "old")], {5: pull("old")})
+        self.assertEqual(sc.superseded("o/r"), [])  # remembers head "old"
+        gh.pulls[5] = pull("new")
+        gh.runs["queued"] = [pr_run(7, "old"), pr_run(9, "new")]
+        gh.jobs[9] = [job(90)]
+        sc.queued("o/r")
+        # run 9 is for the new head although the remembered head is "old": it is
+        # kept, and the remembered head is replaced by the fresh read
+        first = sc.superseded("o/r")
+        self.assertNotIn(9, first)
+        # run 7 may wait one more poll on the remembered head, then it is cancelled
+        self.assertEqual(sc.superseded("o/r"), [7])
+
+    def test_runs_that_are_not_pull_requests_are_never_cancelled(self):
+        sc, _ = self.scan([pr_run(7, "old", event="push")], {})
+        self.assertEqual(sc.superseded("o/r"), [])
+
+    def test_a_closed_pull_request_is_left_alone(self):
+        sc, _ = self.scan([pr_run(7, "old")], {5: pull("new", state="closed")})
+        self.assertEqual(sc.superseded("o/r"), [])
+
+    def test_a_pull_request_that_cannot_be_read_is_left_alone(self):
+        sc, _ = self.scan([pr_run(7, "old")], {})
+        self.assertEqual(sc.superseded("o/r"), [])
+
+    def test_a_run_with_nothing_queued_for_the_mac_is_left_alone(self):
+        sc, _ = self.scan([pr_run(7, "old")], {5: pull("new")}, jobs={7: [job(70, "in_progress")]})
+        self.assertEqual(sc.superseded("o/r"), [])
 
 
 class ScannerTests(unittest.TestCase):
@@ -552,3 +618,27 @@ class ServeHookTests(unittest.TestCase):
     def test_the_hook_file_is_next_to_the_poller(self):
         self.assertEqual(Path(M["HOOK_FILE"]), HOOK)
         self.assertTrue(HOOK.is_file())
+
+
+class CancelSupersededTests(unittest.TestCase):
+    def test_only_the_superseded_run_is_cancelled_through_the_api(self):
+        gh = FakeGh(
+            {"queued": [pr_run(7, "old"), pr_run(8, "new")]},
+            {7: [job(70)], 8: [job(80)]},
+            {5: pull("new")},
+        )
+        poller = M["Poller"]("unused.tgz")
+        poller.scanner = JobScanner(gh)
+        poller.scanner.queued("o/r")
+        calls = []
+        live = M["Poller"].cancel_superseded.__globals__
+        saved = {k: live[k] for k in ("run", "log")}
+        live["run"] = lambda cmd, **kw: calls.append(cmd) or subprocess.CompletedProcess(
+            cmd, 0, "", ""
+        )
+        live["log"] = lambda *_: None
+        self.addCleanup(live.update, saved)
+        poller.cancel_superseded("o/r")
+        self.assertEqual(calls, [["gh", "api", "-X", "POST", "repos/o/r/actions/runs/7/cancel"]])
+        self.assertNotIn(7, poller.scanner.pr_of)
+        self.assertIn(8, poller.scanner.pr_of)

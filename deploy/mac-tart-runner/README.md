@@ -106,6 +106,16 @@ the Mac when it is assigned to a VM that was started for another job. The hook
 file must sit next to `mac-tart-runner.py`; a poller without it starts no VM.
 Keep outside pull requests blocked at repository level as well.
 
+## Superseded pull request runs
+
+A runner takes whatever queued job GitHub offers it, so a run for an older
+commit of a pull request would use a VM even though nobody needs its result.
+Each poll the poller reads the head commit of the pull request behind every
+run that still has a job queued for the Mac, and cancels the run when the head
+has moved on (the head is read again before anything is cancelled; a pull
+request that is closed or cannot be read is left alone). Runs that are not
+pull requests are never cancelled.
+
 ## Install
 
 ```sh

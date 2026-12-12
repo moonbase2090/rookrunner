@@ -7,6 +7,10 @@ This file does not reconstruct earlier milestones.
 
 ## [Unreleased]
 
+- The Mac CI poller cancels a pull request run that still waits for the Mac when
+  the pull request has a newer commit, so superseded runs no longer take a
+  slot. Runs that are not pull requests, and pull requests that cannot be
+  read, are left alone.
 - Every Mac CI VM runs a job-started hook that fails a pull request job before
   its first step when the head repository is not the repository being served
   (a fork, or a deleted fork). The hook file is installed next to the poller.
