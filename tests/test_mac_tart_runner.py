@@ -691,3 +691,140 @@ class PollOnceSupersededTests(unittest.TestCase):
         )
         self.assertEqual(cancelled, ["repos/o/r/actions/runs/7/cancel"])
         self.assertEqual(len(started), 1)
+
+
+class VanishedJobTests(unittest.TestCase):
+    def test_a_job_cancelled_without_a_runner_is_described(self):
+        line = M["describe_vanished"](
+            {
+                "id": 5,
+                "name": "macos-signing-tests",
+                "run_id": 9,
+                "run_attempt": 2,
+                "status": "completed",
+                "conclusion": "cancelled",
+                "created_at": "c",
+                "completed_at": "d",
+                "runner_name": None,
+            }
+        )
+        for part in ("5", "macos-signing-tests", "run 9", "attempt 2", "cancelled", "d"):
+            self.assertIn(part, line)
+
+    def test_a_job_a_runner_took_is_not_reported(self):
+        self.assertIsNone(M["describe_vanished"]({"id": 5, "runner_name": "ci-mac-1"}))
+
+    def poll(self, first, second, jobs):
+        calls = []
+
+        class Scan:
+            def __init__(s):
+                s.gh = lambda path, **kw: jobs[int(path.rsplit("/", 1)[1])]
+                s.batches = [first, second]
+
+            def queued(s, repo):
+                return s.batches.pop(0)
+
+        poller = M["Poller"]("unused.tgz")
+        poller.scanner = Scan()
+        live = M["Poller"].report_vanished.__globals__
+        saved = live["log"]
+        live["log"] = calls.append
+        self.addCleanup(live.__setitem__, "log", saved)
+        poller.report_vanished("o/r", poller.scanner.queued("o/r"))
+        poller.report_vanished("o/r", poller.scanner.queued("o/r"))
+        return calls
+
+    def test_only_the_job_that_vanished_unserved_is_logged(self):
+        calls = self.poll(
+            [(1, "t"), (2, "t"), (3, "t")],
+            [(3, "t")],
+            {
+                1: {
+                    "id": 1,
+                    "name": "a",
+                    "run_id": 7,
+                    "status": "completed",
+                    "conclusion": "cancelled",
+                },
+                2: {"id": 2, "name": "b", "runner_name": "ci-mac-1"},
+            },
+        )
+        self.assertEqual(len(calls), 1)
+        self.assertIn("queued job 1", calls[0])
+        self.assertIn("o/r", calls[0])
+
+    def test_nothing_is_logged_while_the_queue_only_grows(self):
+        self.assertEqual(self.poll([(1, "t")], [(1, "t"), (2, "t")], {}), [])
+
+    def test_a_job_that_cannot_be_read_is_still_noted(self):
+        calls = self.poll([(1, "t")], [], {})
+        self.assertEqual(len(calls), 1)
+        self.assertIn("could not read", calls[0])
+
+    def test_a_job_that_is_only_starting_is_not_reported(self):
+        self.assertIsNone(
+            M["describe_vanished"]({"id": 5, "status": "in_progress", "runner_name": None})
+        )
+        self.assertIsNone(M["describe_vanished"]({"id": 5, "status": "queued"}))
+
+
+class PollOnceLaunchTests(unittest.TestCase):
+    def poll(self, vanished_read, order=None):
+        """One poll with a job that left the queue and one that is waiting."""
+        poller = M["Poller"]("unused.tgz")
+        started = []
+        order = order if order is not None else []
+
+        class Scan:
+            def gh(s, path, **kw):
+                return vanished_read(path)
+
+            def queued(s, repo):
+                return [(2, "t")]
+
+            def superseded(s, repo):
+                return []
+
+        poller.scanner = Scan()
+        poller.last_queued["o/r"] = {1}
+        poller.heartbeat = lambda: None
+        poller.release_hold = lambda repo: None
+        poller.pull_from_hosted = lambda repo: None
+        poller.serve = lambda repo, name: (started.append((repo, name)), order.append("serve"))
+        logged = []
+        live = M["Poller"].poll_once.__globals__
+        patches = {
+            "log": logged.append,
+            "REPOS": ["o/r"],
+            "running_macos_vms": lambda: 0,
+            "free_pct": lambda: 90.0,
+            "CI_MAX": 1,
+        }
+        saved = {k: live[k] for k in patches}
+        live.update(patches)
+        self.addCleanup(live.update, saved)
+        with (
+            unittest.mock.patch.object(live["time"], "sleep"),
+            unittest.mock.patch.object(live["threading"].Thread, "start", lambda t: t.run()),
+        ):
+            poller.poll_once()
+        return started, logged
+
+    def test_a_failing_read_of_a_vanished_job_does_not_stop_a_vm_from_starting(self):
+        def broken(path):
+            raise RuntimeError("gh hung")
+
+        started, logged = self.poll(broken)
+        self.assertEqual(len(started), 1)
+        self.assertTrue(any("could not read" in line for line in logged))
+
+    def test_the_vanished_job_is_read_only_after_the_vm_was_started(self):
+        order = []
+
+        def read(path):
+            order.append("read")
+            return {"id": 1, "status": "completed", "conclusion": "cancelled"}
+
+        self.poll(read, order)
+        self.assertEqual(order, ["serve", "read"])

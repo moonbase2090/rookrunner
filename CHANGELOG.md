@@ -7,6 +7,9 @@ This file does not reconstruct earlier milestones.
 
 ## [Unreleased]
 
+- The Mac CI poller logs every job that was queued for the Mac and left the queue
+  without a runner taking it (for example a cancelled run), with its run,
+  attempt and times, so an unexplained cancel can be traced.
 - The Mac CI poller cancels a pull request run that still waits for the Mac when
   the pull request has a newer commit, so superseded runs no longer take a
   slot. Runs that are not pull requests, and pull requests that cannot be
