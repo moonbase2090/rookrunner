@@ -223,6 +223,21 @@ def from_this_repo(run, repo):
     return head.lower() == repo.lower()
 
 
+def describe_vanished(job):
+    """One log line for a job that was queued for the Mac and is now gone, or None
+    when it was simply taken by a runner. A job that ended cancelled without ever
+    having a runner was cancelled by someone or something other than the poller;
+    the API does not say who, so the run and its triggering context are recorded."""
+    if job.get("runner_name"):
+        return None
+    state = job.get("conclusion") or job.get("status") or "unknown"
+    return (
+        f"queued job {job.get('id')} ({job.get('name')}) of run {job.get('run_id')} "
+        f"attempt {job.get('run_attempt')} left the queue without a runner: {state}, "
+        f"created {job.get('created_at')}, completed {job.get('completed_at')}"
+    )
+
+
 class JobScanner:
     """Finds queued LABEL jobs. Reads a run's jobs only when the run changed."""
 
@@ -318,6 +333,7 @@ class Poller:
         self.hold_hosted_until = 0
         self.hold_runs = []
         self.wait_reasons = {}
+        self.last_queued = {}  # repo -> ids of jobs queued for the Mac on the last poll
 
     def serve(self, repo, name):
         t0 = time.time()
@@ -640,10 +656,25 @@ class Poller:
                 log(f"{repo}: moving job {job_id} to the Mac failed: {e}")
             return  # one at a time
 
+    def report_vanished(self, repo, queued):
+        """Logs every job that was queued for the Mac on the last poll and is no
+        longer, unless a runner took it."""
+        now = {q[0] for q in queued}
+        gone = self.last_queued.get(repo, set()) - now
+        self.last_queued[repo] = now
+        for job_id in sorted(gone):
+            try:
+                line = describe_vanished(self.scanner.gh(f"repos/{repo}/actions/jobs/{job_id}"))
+            except Exception as e:
+                line = f"queued job {job_id} left the queue; could not read it: {e}"
+            if line:
+                log(f"{repo}: {line}")
+
     def poll_once(self):
         self.heartbeat()
         for repo in REPOS:
             queued = self.scanner.queued(repo)
+            self.report_vanished(repo, queued)
             with self.lock:
                 active_vms = [dict(vm) for vm in self.active.values()]
                 n_active = len(self.active)

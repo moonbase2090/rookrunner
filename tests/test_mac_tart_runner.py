@@ -552,3 +552,66 @@ class ServeHookTests(unittest.TestCase):
     def test_the_hook_file_is_next_to_the_poller(self):
         self.assertEqual(Path(M["HOOK_FILE"]), HOOK)
         self.assertTrue(HOOK.is_file())
+
+
+class VanishedJobTests(unittest.TestCase):
+    def test_a_job_cancelled_without_a_runner_is_described(self):
+        line = M["describe_vanished"](
+            {
+                "id": 5,
+                "name": "macos-signing-tests",
+                "run_id": 9,
+                "run_attempt": 2,
+                "conclusion": "cancelled",
+                "created_at": "c",
+                "completed_at": "d",
+                "runner_name": None,
+            }
+        )
+        for part in ("5", "macos-signing-tests", "run 9", "attempt 2", "cancelled", "d"):
+            self.assertIn(part, line)
+
+    def test_a_job_a_runner_took_is_not_reported(self):
+        self.assertIsNone(M["describe_vanished"]({"id": 5, "runner_name": "ci-mac-1"}))
+
+    def poll(self, first, second, jobs):
+        calls = []
+
+        class Scan:
+            def __init__(s):
+                s.gh = lambda path, **kw: jobs[int(path.rsplit("/", 1)[1])]
+                s.batches = [first, second]
+
+            def queued(s, repo):
+                return s.batches.pop(0)
+
+        poller = M["Poller"]("unused.tgz")
+        poller.scanner = Scan()
+        live = M["Poller"].report_vanished.__globals__
+        saved = live["log"]
+        live["log"] = calls.append
+        self.addCleanup(live.__setitem__, "log", saved)
+        poller.report_vanished("o/r", poller.scanner.queued("o/r"))
+        poller.report_vanished("o/r", poller.scanner.queued("o/r"))
+        return calls
+
+    def test_only_the_job_that_vanished_unserved_is_logged(self):
+        calls = self.poll(
+            [(1, "t"), (2, "t"), (3, "t")],
+            [(3, "t")],
+            {
+                1: {"id": 1, "name": "a", "run_id": 7, "conclusion": "cancelled"},
+                2: {"id": 2, "name": "b", "runner_name": "ci-mac-1"},
+            },
+        )
+        self.assertEqual(len(calls), 1)
+        self.assertIn("queued job 1", calls[0])
+        self.assertIn("o/r", calls[0])
+
+    def test_nothing_is_logged_while_the_queue_only_grows(self):
+        self.assertEqual(self.poll([(1, "t")], [(1, "t"), (2, "t")], {}), [])
+
+    def test_a_job_that_cannot_be_read_is_still_noted(self):
+        calls = self.poll([(1, "t")], [], {})
+        self.assertEqual(len(calls), 1)
+        self.assertIn("could not read", calls[0])

@@ -7,6 +7,9 @@ This file does not reconstruct earlier milestones.
 
 ## [Unreleased]
 
+- The Mac CI poller logs every job that was queued for the Mac and left the queue
+  without a runner taking it (for example a cancelled run), with its run,
+  attempt and times, so an unexplained cancel can be traced.
 - Every Mac CI VM runs a job-started hook that fails a pull request job before
   its first step when the head repository is not the repository being served
   (a fork, or a deleted fork). The hook file is installed next to the poller.
