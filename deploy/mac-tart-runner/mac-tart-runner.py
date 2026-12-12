@@ -228,9 +228,9 @@ def describe_vanished(job):
     when it was simply taken by a runner. A job that ended cancelled without ever
     having a runner was cancelled by someone or something other than the poller;
     the API does not say who, so the run and its triggering context are recorded."""
-    if job.get("runner_name"):
-        return None
-    state = job.get("conclusion") or job.get("status") or "unknown"
+    if job.get("runner_name") or job.get("status") != "completed":
+        return None  # taken by a runner, or just starting
+    state = job.get("conclusion") or "unknown"
     return (
         f"queued job {job.get('id')} ({job.get('name')}) of run {job.get('run_id')} "
         f"attempt {job.get('run_attempt')} left the queue without a runner: {state}, "
@@ -674,7 +674,6 @@ class Poller:
         self.heartbeat()
         for repo in REPOS:
             queued = self.scanner.queued(repo)
-            self.report_vanished(repo, queued)
             with self.lock:
                 active_vms = [dict(vm) for vm in self.active.values()]
                 n_active = len(self.active)
@@ -700,6 +699,8 @@ class Poller:
                     self.active[name] = {"repo": repo, "busy": False}
                 threading.Thread(target=self.serve, args=(repo, name), daemon=True).start()
                 time.sleep(1.1)
+            # After launching, so a slow read can never hold up job pickup.
+            self.report_vanished(repo, queued)
 
     def main(self):
         os.makedirs(STATE, exist_ok=True)
