@@ -676,6 +676,9 @@ class Poller:
             return  # one at a time
 
     def cancel_superseded(self, repo):
+        """Cancels superseded runs. Returns the ids of their queued jobs, so the
+        caller does not start a VM for them."""
+        dropped = set()
         for rid in self.scanner.superseded(repo):
             r = run(
                 ["gh", "api", "-X", "POST", f"repos/{repo}/actions/runs/{rid}/cancel"], timeout=60
@@ -684,13 +687,17 @@ class Poller:
                 log(f"{repo}: cancel of superseded run {rid} failed: {r.stderr.strip()[:200]}")
             else:
                 log(f"{repo}: cancelled run {rid}, its pull request has a newer commit")
+                dropped.update(j[0] for j in self.scanner.seen.get(rid, (None, []))[1])
                 self.scanner.seen.pop(rid, None)
                 self.scanner.pr_of.pop(rid, None)
+        return dropped
 
     def poll_once(self):
         self.heartbeat()
         for repo in REPOS:
             queued = self.scanner.queued(repo)
+            dropped = self.cancel_superseded(repo)
+            queued = [q for q in queued if q[0] not in dropped]
             with self.lock:
                 active_vms = [dict(vm) for vm in self.active.values()]
                 n_active = len(self.active)
@@ -706,7 +713,6 @@ class Poller:
                 self.wait_reasons[repo] = msg
             else:
                 self.wait_reasons.pop(repo, None)
-            self.cancel_superseded(repo)
             self.release_hold(repo)
             if BUSY_FALLBACK and not self.hold_hosted_until and why and demand:
                 self.fall_back(repo, demand)

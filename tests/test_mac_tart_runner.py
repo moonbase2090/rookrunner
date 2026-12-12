@@ -642,3 +642,52 @@ class CancelSupersededTests(unittest.TestCase):
         self.assertEqual(calls, [["gh", "api", "-X", "POST", "repos/o/r/actions/runs/7/cancel"]])
         self.assertNotIn(7, poller.scanner.pr_of)
         self.assertIn(8, poller.scanner.pr_of)
+
+
+class PollOnceSupersededTests(unittest.TestCase):
+    def poll(self, runs, pulls, jobs):
+        gh = FakeGh({"queued": runs}, jobs, pulls)
+        poller = M["Poller"]("unused.tgz")
+        poller.scanner = JobScanner(gh)
+        started, cancelled = [], []
+        poller.heartbeat = lambda: None
+        poller.release_hold = lambda repo: None
+        poller.pull_from_hosted = lambda repo: None
+        poller.serve = lambda repo, name: started.append((repo, name))
+
+        def fake_run(cmd, **kw):
+            cancelled.append(cmd[-1])
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        live = M["Poller"].poll_once.__globals__
+        patches = {
+            "run": fake_run,
+            "log": lambda *_: None,
+            "REPOS": ["o/r"],
+            "running_macos_vms": lambda: 0,
+            "free_pct": lambda: 90.0,
+            "CI_MAX": 1,
+        }
+        saved = {k: live[k] for k in patches}
+        live.update(patches)
+        self.addCleanup(live.update, saved)
+        with (
+            unittest.mock.patch.object(live["time"], "sleep"),
+            unittest.mock.patch.object(live["threading"].Thread, "start", lambda t: t.run()),
+        ):
+            poller.poll_once()
+        return started, cancelled
+
+    def test_no_vm_starts_for_a_run_that_was_just_cancelled(self):
+        started, cancelled = self.poll([pr_run(7, "old")], {5: pull("new")}, {7: [job(70)]})
+        self.assertEqual(cancelled, ["repos/o/r/actions/runs/7/cancel"])
+        self.assertEqual(started, [])
+
+    def test_a_vm_still_starts_for_the_current_run_next_to_a_cancelled_one(self):
+        started, cancelled = self.poll(
+            [pr_run(7, "old"), pr_run(8, "new")],
+            {5: pull("new")},
+            {7: [job(70)], 8: [job(80)]},
+        )
+        self.assertEqual(cancelled, ["repos/o/r/actions/runs/7/cancel"])
+        self.assertEqual(len(started), 1)
