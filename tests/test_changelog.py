@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 
-"""CHANGELOG records 0.1.31 through 0.1.1 and still has no 0.1.0 section."""
+"""CHANGELOG records 0.1.32 through 0.1.1 and still has no 0.1.0 section."""
 
 import unittest
 from pathlib import Path
@@ -84,9 +84,13 @@ class ChangelogTests(unittest.TestCase):
         self.assertNotIn("A poll can record the pending status it already posted", prose)
 
     def test_current_version_and_its_entries_are_released(self):
-        self.assertIn("The current package version is 0.1.31.", TEXT)
-        unreleased = TEXT.split("## [Unreleased]", 1)[1].split("## [0.1.31]", 1)[0]
-        self.assertNotIn("The package version is 0.1.31.", unreleased)
+        self.assertIn("The current package version is 0.1.32.", TEXT)
+        unreleased = TEXT.split("## [Unreleased]", 1)[1].split("## [0.1.32]", 1)[0]
+        self.assertNotIn("The package version is 0.1.32.", unreleased)
+        section = TEXT.split("## [0.1.32] - 2026-12-16", 1)[1].split("## [0.1.31]", 1)[0]
+        prose = " ".join(section.split())
+        self.assertIn("The package version is 0.1.32.", prose)
+        self.assertIn("writes its log paths relative", prose)
         section = TEXT.split("## [0.1.31] - 2026-12-16", 1)[1].split("## [0.1.30]", 1)[0]
         prose = " ".join(section.split())
         self.assertIn("The package version is 0.1.31.", prose)

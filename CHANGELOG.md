@@ -1,11 +1,20 @@
 # Changelog
 
 The format is Keep a Changelog. Versions follow semantic versioning.
-The current package version is 0.1.31. A published release section
+The current package version is 0.1.32. A published release section
 names the wheel and tarball hashes once those files are published.
 This file does not reconstruct earlier milestones.
 
 ## [Unreleased]
+
+## [0.1.32] - 2026-12-16
+
+- The example launch agent for the Mac CI poller writes its log paths relative
+  to the home directory, so the source distribution passes the release text
+  check.
+
+- The package version is 0.1.32. A wheel and a source tarball can be built
+  from this tree. This change does not create a tag.
 
 ## [0.1.31] - 2026-12-16
 
