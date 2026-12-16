@@ -7,6 +7,10 @@ This file does not reconstruct earlier milestones.
 
 ## [Unreleased]
 
+- An idle worker no longer scans every stored run on each poll for queued runs.
+  The worker adds an index on the run state when it opens its database, and an
+  idle slot doubles its wait between empty polls from 20 ms up to 1 s. A new
+  submission wakes idle slots at once, so pickup stays fast.
 - The Mac CI poller logs every job that was queued for the Mac and left the queue
   without a runner taking it (for example a cancelled run), with its run,
   attempt and times, so an unexplained cancel can be traced.
