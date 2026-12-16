@@ -208,6 +208,10 @@ _QUEUED_FIXTURE_ROWS = (
     "AND json_extract(record, '$.input.kind')='development_fixture' "
     "ORDER BY sequence"
 )
+# An idle slot polls for queued runs. Each empty poll doubles the wait from
+# _IDLE_WAIT_MIN up to _IDLE_WAIT_MAX. A picked run or a new submission resets it.
+_IDLE_WAIT_MIN = 0.02
+_IDLE_WAIT_MAX = 1.0
 _CONCURRENCY_NOTE = (
     "Concurrency is enforced on this one worker. A group name is case "
     "insensitive. queue max keeps at most 100 pending runs in that group."
@@ -769,6 +773,8 @@ class Worker:
         # Off-host copies of finished runs. None keeps today's behavior: nothing leaves the host.
         self.archive = None if log_archive is None else LogArchive(log_archive)
         self.archive_wake = threading.Event()
+        self.queue_changed = threading.Condition()
+        self.queue_generation = 0
         self.archive_thread = None
         self.archive_last_error = None
         self.socket_path = self.state / "worker.sock"
@@ -912,6 +918,12 @@ class Worker:
                     error TEXT
                 );
             """)
+            # The queued and running lookups filter on the state inside the record.
+            # Without this index each lookup scans every stored run.
+            self.db.execute(
+                "CREATE INDEX IF NOT EXISTS runs_state_sequence "
+                "ON runs(json_extract(record, '$.state'), sequence)"
+            )
             columns = {row[1] for row in self.db.execute("PRAGMA table_info(artifacts)")}
             if "name" not in columns:
                 self.db.execute("ALTER TABLE artifacts ADD COLUMN name TEXT")
@@ -1004,6 +1016,8 @@ class Worker:
 
     def close(self):
         self.stop.set()
+        with self.queue_changed:
+            self.queue_changed.notify_all()
         self.archive_wake.set()
         if self.archive_thread is not None:
             self.archive_thread.join()
@@ -1422,9 +1436,12 @@ class Worker:
             self.execution_error = "scheduler stopped; restart worker to reconcile runs"
 
     def execute_queue(self):
+        idle_wait = _IDLE_WAIT_MIN
         while not self.stop.is_set():
             lease = None
             picked = None
+            with self.queue_changed:
+                generation = self.queue_generation
             with self.guard:
                 if self.execution_error is not None:
                     return
@@ -1455,12 +1472,31 @@ class Worker:
                         self._fail_unclaimed(record)
                         picked = None
             if not picked:
-                self.stop.wait(0.02)
+                if self._wait_for_queue(idle_wait, generation):
+                    idle_wait = _IDLE_WAIT_MIN
+                else:
+                    idle_wait = min(idle_wait * 2, _IDLE_WAIT_MAX)
                 continue
+            idle_wait = _IDLE_WAIT_MIN
             if kind == "development_fixture":
                 self._finish_fixture(record, request)
             else:
                 self._execute_workflow(record, request, lease)
+
+    def _wake_queue(self):
+        """Wake idle slots so a new submission is picked up without the idle wait."""
+
+        with self.queue_changed:
+            self.queue_generation += 1
+            self.queue_changed.notify_all()
+
+    def _wait_for_queue(self, timeout, generation):
+        """Wait up to timeout seconds. Return True when a submission arrived meanwhile."""
+
+        with self.queue_changed:
+            if self.queue_generation == generation and not self.stop.is_set():
+                self.queue_changed.wait(timeout)
+            return self.queue_generation != generation
 
     def _apply_concurrency(self, record):
         """Cancel queued peers in this transaction. Return running ids to stop."""
@@ -2448,6 +2484,7 @@ class Worker:
             self._sync_state_files()
             store.commit()
             self._pending_concurrency_cancels.extend(running_ids)
+            self._wake_queue()
             return record
         finally:
             if store.is_open:
@@ -2813,6 +2850,7 @@ class Worker:
                 (record["run_id"], key, normalized, canonical(record), b""),
             )
         self._sync_state_files()
+        self._wake_queue()
         return record
 
     def privileges(self):
