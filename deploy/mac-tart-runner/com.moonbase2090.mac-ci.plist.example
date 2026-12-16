@@ -17,6 +17,6 @@
   <key>ThrottleInterval</key><integer>30</integer>
   <key>ProcessType</key><string>Background</string>
   <key>ExitTimeOut</key><integer>150</integer>
-  <key>StandardOutPath</key><string>/Users/USER/Library/Logs/moonbase-mac-ci.log</string>
-  <key>StandardErrorPath</key><string>/Users/USER/Library/Logs/moonbase-mac-ci.log</string>
+  <key>StandardOutPath</key><string>~/Library/Logs/moonbase-mac-ci.log</string>
+  <key>StandardErrorPath</key><string>~/Library/Logs/moonbase-mac-ci.log</string>
 </dict></plist>
