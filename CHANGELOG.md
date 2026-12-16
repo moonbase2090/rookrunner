@@ -1,11 +1,13 @@
 # Changelog
 
 The format is Keep a Changelog. Versions follow semantic versioning.
-The current package version is 0.1.30. A published release section
+The current package version is 0.1.31. A published release section
 names the wheel and tarball hashes once those files are published.
 This file does not reconstruct earlier milestones.
 
 ## [Unreleased]
+
+## [0.1.31] - 2026-12-16
 
 - An idle worker no longer scans every stored run on each poll for queued runs.
   The worker adds an index on the run state when it opens its database, and an
@@ -134,6 +136,9 @@ This file does not reconstruct earlier milestones.
   CPU budget. Each job reserves two CPUs plus one for each concurrent service.
   Other repositories can use idle capacity up to their worker and placement
   caps. The Docker daemon label `rookrunner.cpu-budget` can lower the limit.
+
+- The package version is 0.1.31. A wheel and a source tarball can be built
+  from this tree. This change does not create a tag.
 
 ## [0.1.30] - 2026-11-29
 
