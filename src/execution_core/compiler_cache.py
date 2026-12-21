@@ -24,9 +24,11 @@ worker finds one on its `PATH`. The job sees it read-only. A worker without a
 usable binary runs jobs with no compiler cache and no error.
 
 Cargo runs `RUSTC_WRAPPER` as `wrapper rustc args`. The wrapper the engine
-mounts runs `sccache` when it starts in the job's image and runs the compiler
-directly when it does not (a binary for another architecture, a missing
-library), so a cache problem can never fail a build.
+mounts uses `/bin/bash` (which preserves hyphenated `CARGO_BIN_EXE_*`
+environment variables that `dash` strips) to run `sccache` when it starts in
+the job's image and runs the compiler directly when it does not (a binary for
+another architecture, a missing library), so a cache problem can never fail a
+build. The job image must provide `/bin/bash`.
 
 Everything the engine sets is a default a workflow may replace. A workflow
 that sets its own `RUSTC_WRAPPER` (or cargo's `CARGO_BUILD_RUSTC_WRAPPER`)
@@ -68,32 +70,14 @@ DEFAULT_KEYS = (
 )
 _VERSION = re.compile(rb"sccache \d+\.\d+")
 _WRAPPER = (
-    "#!/usr/bin/env python3\n"
+    "#!/bin/bash\n"
     "# Run by cargo as: rustc-wrapper rustc ARGS. Use sccache when it starts here,\n"
-    "# the compiler itself when it does not. Python preserves non-POSIX env names\n"
-    "# (such as Cargo's hyphenated CARGO_BIN_EXE_<bin>) that /bin/sh (dash) strips.\n"
-    "import os\n"
-    "import subprocess\n"
-    "import sys\n"
-    "\n"
-    "if len(sys.argv) < 2:\n"
-    "    raise SystemExit(1)\n"
-    "try:\n"
-    "    ok = (\n"
-    "        subprocess.run(\n"
-    f"            [{TOOL_PATH!r}, '--version'],\n"
-    "            stdin=subprocess.DEVNULL,\n"
-    "            stdout=subprocess.DEVNULL,\n"
-    "            stderr=subprocess.DEVNULL,\n"
-    "            check=False,\n"
-    "        ).returncode\n"
-    "        == 0\n"
-    "    )\n"
-    "except OSError:\n"
-    "    ok = False\n"
-    "if ok:\n"
-    f"    os.execv({TOOL_PATH!r}, [{TOOL_PATH!r}, *sys.argv[1:]])\n"
-    "os.execvp(sys.argv[1], sys.argv[1:])\n"
+    "# the compiler itself when it does not. bash preserves hyphenated\n"
+    "# CARGO_BIN_EXE_* env vars that /bin/sh (dash) strips.\n"
+    f'if "{TOOL_PATH}" --version >/dev/null 2>&1; then\n'
+    f'    exec "{TOOL_PATH}" "$@"\n'
+    "fi\n"
+    'exec "$@"\n'
 )
 
 
