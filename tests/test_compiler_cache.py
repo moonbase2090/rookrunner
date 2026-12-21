@@ -69,9 +69,28 @@ class LocateTests(unittest.TestCase):
         mode = stat.S_IMODE(found.wrapper.stat().st_mode)
         self.assertEqual(mode, 0o555)
         text = found.wrapper.read_text()
-        self.assertIn(f'exec "{TOOL_PATH}" "$@"', text)
-        self.assertTrue(text.rstrip().endswith('exec "$@"'))
+        self.assertTrue(text.startswith("#!/usr/bin/env python3\n"))
+        self.assertIn(f"os.execv({TOOL_PATH!r}, [{TOOL_PATH!r}, *sys.argv[1:]])", text)
+        self.assertTrue(text.rstrip().endswith("os.execvp(sys.argv[1], sys.argv[1:])"))
         self.assertEqual(found.binary, Path(os.path.realpath(self.root / "sccache")))
+
+    def test_wrapper_preserves_hyphenated_cargo_bin_exe_env_vars(self):
+        found = locate(self.state, _tool(self.root))
+        self.assertIsNotNone(found)
+        env = {**os.environ, "CARGO_BIN_EXE_example-tool": "/tmp/example-tool"}
+        done = subprocess.run(
+            [
+                str(found.wrapper),
+                "python3",
+                "-c",
+                "import os; print(os.environ.get('CARGO_BIN_EXE_example-tool', ''))",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(done.stdout.strip(), "/tmp/example-tool")
 
     def test_the_binary_is_found_on_the_path_when_the_operator_names_none(self):
         tool = _tool(self.root)

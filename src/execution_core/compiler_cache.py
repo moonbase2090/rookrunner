@@ -68,13 +68,32 @@ DEFAULT_KEYS = (
 )
 _VERSION = re.compile(rb"sccache \d+\.\d+")
 _WRAPPER = (
-    "#!/bin/sh\n"
+    "#!/usr/bin/env python3\n"
     "# Run by cargo as: rustc-wrapper rustc ARGS. Use sccache when it starts here,\n"
-    "# the compiler itself when it does not.\n"
-    f'if "{TOOL_PATH}" --version >/dev/null 2>&1; then\n'
-    f'    exec "{TOOL_PATH}" "$@"\n'
-    "fi\n"
-    'exec "$@"\n'
+    "# the compiler itself when it does not. Python preserves non-POSIX env names\n"
+    "# (such as Cargo's hyphenated CARGO_BIN_EXE_<bin>) that /bin/sh (dash) strips.\n"
+    "import os\n"
+    "import subprocess\n"
+    "import sys\n"
+    "\n"
+    "if len(sys.argv) < 2:\n"
+    "    raise SystemExit(1)\n"
+    "try:\n"
+    "    ok = (\n"
+    "        subprocess.run(\n"
+    f"            [{TOOL_PATH!r}, '--version'],\n"
+    "            stdin=subprocess.DEVNULL,\n"
+    "            stdout=subprocess.DEVNULL,\n"
+    "            stderr=subprocess.DEVNULL,\n"
+    "            check=False,\n"
+    "        ).returncode\n"
+    "        == 0\n"
+    "    )\n"
+    "except OSError:\n"
+    "    ok = False\n"
+    "if ok:\n"
+    f"    os.execv({TOOL_PATH!r}, [{TOOL_PATH!r}, *sys.argv[1:]])\n"
+    "os.execvp(sys.argv[1], sys.argv[1:])\n"
 )
 
 
