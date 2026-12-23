@@ -231,6 +231,7 @@ class StatusPageTests(unittest.TestCase):
             head, body = self.exchange(GET)
         self.assertEqual(seen, ["status.view"])
         self.assertIn("0.1.32", body)
+        self.assertIn(f"<td>#1 {run_id}</td>", body)
         self.assertIn("12s", body)
         self.assertIn("succeeded", body)
         self.assertIn("<td>succeeded</td><td>0</td><td>12s</td>", body)

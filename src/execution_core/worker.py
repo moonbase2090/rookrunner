@@ -3135,6 +3135,7 @@ class Worker:
         exit_code = record.get("exit_code")
         return {
             "run_id": record["run_id"],
+            "run_number": record["run_number"],
             "repository": repository,
             "subject": _subject(
                 event_name,
@@ -3159,10 +3160,10 @@ class Worker:
         error = described.get("readiness_error")
         clock = datetime.now(UTC)
         recent_rows = self.db.execute(
-            "SELECT request, record FROM runs ORDER BY sequence DESC LIMIT 20"
+            "SELECT sequence, request, record FROM runs ORDER BY sequence DESC LIMIT 20"
         ).fetchall()
         queued_rows = self.db.execute(
-            "SELECT request, record FROM runs "
+            "SELECT sequence, request, record FROM runs "
             "WHERE json_extract(record, '$.state')='queued' ORDER BY sequence ASC LIMIT ?",
             (MAX_QUEUE,),
         ).fetchall()
@@ -3176,6 +3177,7 @@ class Worker:
             request = self._stored_object(row["request"])
             if record is None or "run_id" not in record:
                 continue
+            record["run_number"] = row["sequence"]
             recent.append((record, {} if request is None else request))
         queued = []
         for row in queued_rows:
@@ -3183,6 +3185,7 @@ class Worker:
             request = self._stored_object(row["request"])
             if record is None or "run_id" not in record:
                 continue
+            record["run_number"] = row["sequence"]
             queued.append((record, {} if request is None else request))
         ids = []
         for record, _request in recent + queued:
@@ -3218,6 +3221,7 @@ class Worker:
             queue.append(
                 {
                     "run_id": record["run_id"],
+                    "run_number": record["run_number"],
                     "repository": _event_repository(event),
                     "subject": _subject(
                         event_name,

@@ -163,7 +163,12 @@ class StatusViewTests(unittest.TestCase):
             ),
             {},
         )
-        found = {row["run_id"]: row for row in self.view()["runs"]}
+        view = self.view()
+        found = {row["run_id"]: row for row in view["runs"]}
+        self.assertEqual(found[queued]["run_number"], 1)
+        self.assertEqual(found[cancelled]["run_number"], 2)
+        self.assertEqual(view["queue"][0]["run_number"], 1)
+        validator("StatusView").validate(view)
         for run_id in (queued, cancelled):
             self.assertEqual(found[run_id]["duration"], "unstarted")
             self.assertIsNone(found[run_id]["duration_seconds"])

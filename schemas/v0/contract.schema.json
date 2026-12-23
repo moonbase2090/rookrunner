@@ -2533,6 +2533,10 @@
     "StatusRun": {
       "type": "object",
       "properties": {
+        "run_number": {
+          "type": "integer",
+          "minimum": 1
+        },
         "run_id": {
           "$ref": "#/$defs/Uuid"
         },
@@ -2687,6 +2691,10 @@
     "StatusQueueItem": {
       "type": "object",
       "properties": {
+        "run_number": {
+          "type": "integer",
+          "minimum": 1
+        },
         "run_id": {
           "$ref": "#/$defs/Uuid"
         },

@@ -439,6 +439,14 @@ def _check_cell(row):
     return f'<td><a href="{href}" rel="noopener noreferrer">check</a></td>'
 
 
+def _run_cell(row):
+    number = row.get("run_number")
+    run_id = row.get("run_id")
+    if type(number) is int and number > 0 and isinstance(run_id, str):
+        return _text(f"#{number} {run_id}")
+    return _text(run_id)
+
+
 def _runs(rows):
     if not isinstance(rows, list):
         return _UNAVAILABLE
@@ -449,7 +457,7 @@ def _runs(rows):
         state = row.get("state")
         state_cell = state if isinstance(state, str) and _TOKEN.fullmatch(state) else "unknown"
         cells = (
-            _text(row.get("run_id")),
+            _run_cell(row),
             _repo_cell(row.get("repository")),
             _subject_cell(row.get("subject")),
             _field_cell(row.get("workflow")),
@@ -478,7 +486,7 @@ def _queue(rows):
             continue
         waiting = "true" if row.get("waiting") is True else "false"
         cells = (
-            _text(row.get("run_id")),
+            _run_cell(row),
             _repo_cell(row.get("repository")),
             _subject_cell(row.get("subject")),
             _field_cell(row.get("workflow")),
