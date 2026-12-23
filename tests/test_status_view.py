@@ -7,6 +7,8 @@ import unittest
 import uuid
 
 from execution_core.protocol import canonical
+from execution_core.checks import post_commit_status
+from test_status import _snapshot, COMMIT
 from execution_core.worker import Worker
 from schema_support import SCHEMA, validator
 
@@ -113,6 +115,118 @@ class StatusViewTests(unittest.TestCase):
     def runs(self):
         return self.worker.db.execute("SELECT count(*) FROM runs").fetchone()[0]
 
+    def test_optional_check_is_neutral_and_retains_raw_failure(self):
+        for policy in ("required", "advisory", "experimental", "quarantined"):
+            row = _record(
+                str(uuid.uuid4()),
+                state="failed",
+                started_at=STARTED,
+                finished_at=FINISHED,
+                exit_code=1,
+            )
+            snapshot, digest = _snapshot(self.state)
+            row["input"].update(
+                workflow=".github/workflows/observations.yml",
+                job_id="observe-latency",
+                snapshot_id=snapshot,
+                digest=digest,
+                tested_commit=COMMIT,
+            )
+            row["steps"] = [dict(id="test", status="failed", exit_code=1)]
+            if policy != "required":
+                row["test_policy"] = dict(policy=policy, review="acme/demo#11")
+                if policy == "quarantined":
+                    row["test_policy"].update(ticket="CI-123", expires="2099-12-01")
+            key = self.insert(row, {"event": {"repository": {"full_name": "acme/demo"}}})
+            params = dict(
+                run_id=key,
+                tested_commit=COMMIT,
+                status_sha=TIP,
+                context="rookrunner/observations.yml/observe-latency",
+            )
+            reply = self.call("run.status", dict(params, checks=True))
+            decision = reply["result"]
+            self.assertEqual(decision["state"], "failure")
+            self.assertEqual(
+                decision["check_conclusion"], "failure" if policy == "required" else "neutral"
+            )
+            self.assertEqual(post_commit_status(decision), policy == "required")
+            self.assertEqual(
+                self.call(
+                    "run.status", dict(params, checks=True, context="rookrunner/release.yml/test")
+                )["result"]["check_conclusion"],
+                "failure",
+            )
+            self.assertEqual(self.call("run.status", params)["result"]["state"], "failure")
+            view = self.view()["runs"][0]
+            self.assertEqual(view["test_policy"], policy)
+            self.assertEqual(view.get("non_blocking", False), policy != "required")
+            self.assertEqual(view["state"], "failed")
+            validator("StatusView").validate(self.view())
+            validator("StatusResult").validate(decision)
+            posted = self.call(
+                "run.status",
+                dict(
+                    params,
+                    check_run_id=77,
+                    check_status="completed",
+                    check_conclusion=decision["check_conclusion"],
+                ),
+            )
+            self.assertEqual(posted["result"]["action"], "recorded")
+            self.assertEqual(
+                self.call("run.status", dict(params, checks=True))["result"]["action"], "skip"
+            )
+
+    def test_advisory_pending_has_no_legacy_status(self):
+        row = _record(
+            str(uuid.uuid4()), state="queued", started_at=None, finished_at=None, exit_code=None
+        )
+        snapshot, digest = _snapshot(self.state)
+        row["input"].update(
+            workflow=".github/workflows/observations.yml",
+            job_id="observe-latency",
+            snapshot_id=snapshot,
+            digest=digest,
+            tested_commit=COMMIT,
+        )
+        row["test_policy"] = dict(policy="advisory", review="acme/demo#11")
+        key = self.insert(row, {"event": {"repository": {"full_name": "acme/demo"}}})
+        params = dict(
+            run_id=key,
+            tested_commit=COMMIT,
+            status_sha=TIP,
+            context="rookrunner/observations.yml/observe-latency",
+            checks=True,
+        )
+        decision = self.call("run.status", params)["result"]
+        validator("StatusResult").validate(decision)
+        self.assertEqual(decision["check_status"], "queued")
+        self.assertFalse(post_commit_status(decision))
+
+    def test_inconsistent_retries_suggest_but_do_not_apply_quarantine(self):
+        for revision, code in [(TIP, 0), (MERGE, 1), (MERGE, 0)]:
+            row = _record(
+                str(uuid.uuid4()),
+                state="failed" if code else "succeeded",
+                started_at=STARTED,
+                finished_at=FINISHED,
+                exit_code=code,
+            )
+            row["input"].update(
+                workflow=".github/workflows/observations.yml",
+                job_id="observe-latency",
+                tested_commit=revision,
+            )
+            row["steps"] = [dict(id="test", status=row["state"], exit_code=code)]
+            self.insert(row, {"event": {"repository": {"full_name": "acme/demo"}}})
+            if code:
+                self.assertNotIn("suggest_quarantine", self.view()["runs"][0])
+        latest = self.view()["runs"][0]
+        self.assertEqual((latest["test_failures"], latest["test_samples"]), (1, 3))
+        self.assertTrue(latest["suggest_quarantine"])
+        self.assertEqual(latest["test_policy"], "required")
+
     def test_a_twelve_second_span_is_finished(self):
         run_id = str(uuid.uuid4())
         self.insert(
@@ -163,7 +277,12 @@ class StatusViewTests(unittest.TestCase):
             ),
             {},
         )
-        found = {row["run_id"]: row for row in self.view()["runs"]}
+        view = self.view()
+        found = {row["run_id"]: row for row in view["runs"]}
+        self.assertEqual(found[queued]["run_number"], 1)
+        self.assertEqual(found[cancelled]["run_number"], 2)
+        self.assertEqual(view["queue"][0]["run_number"], 1)
+        validator("StatusView").validate(view)
         for run_id in (queued, cancelled):
             self.assertEqual(found[run_id]["duration"], "unstarted")
             self.assertIsNone(found[run_id]["duration_seconds"])

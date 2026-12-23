@@ -182,6 +182,10 @@ tools can also use their own command-line flags or jobservers.
 
 `status.view` returns the worker, the poll stamp, the newest 20
 runs, the queue, and the active groups. It creates no run.
+Recent and queued rows include a positive integer `run_number` from the
+worker database insertion sequence. It stays with the run across state
+changes. Numbers span repositories on one worker and can have gaps.
+Older workers may omit the field. Use `run_id` for API requests.
 `poll.record` writes `poll_completed_at` and `poll_repository`.
 The poll command calls it after posts and before the final state
 save, once for the single caller and once per place whose origin

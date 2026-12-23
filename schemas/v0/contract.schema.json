@@ -632,6 +632,32 @@
     "Run": {
       "type": "object",
       "properties": {
+        "test_policy": {
+          "type": "object",
+          "properties": {
+            "policy": {
+              "enum": [
+                "advisory",
+                "quarantined",
+                "experimental"
+              ]
+            },
+            "review": {
+              "type": "string"
+            },
+            "expires": {
+              "type": "string"
+            },
+            "ticket": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "policy",
+            "review"
+          ],
+          "additionalProperties": false
+        },
         "run_id": {
           "$ref": "#/$defs/Uuid"
         },
@@ -2194,6 +2220,9 @@
     "StatusResult": {
       "type": "object",
       "properties": {
+        "check_only": {
+          "type": "boolean"
+        },
         "action": {
           "enum": [
             "post",
@@ -2533,6 +2562,32 @@
     "StatusRun": {
       "type": "object",
       "properties": {
+        "test_policy": {
+          "enum": [
+            "required",
+            "advisory",
+            "quarantined",
+            "experimental"
+          ]
+        },
+        "non_blocking": {
+          "type": "boolean"
+        },
+        "test_samples": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "test_failures": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "suggest_quarantine": {
+          "type": "boolean"
+        },
+        "run_number": {
+          "type": "integer",
+          "minimum": 1
+        },
         "run_id": {
           "$ref": "#/$defs/Uuid"
         },
@@ -2687,6 +2742,10 @@
     "StatusQueueItem": {
       "type": "object",
       "properties": {
+        "run_number": {
+          "type": "integer",
+          "minimum": 1
+        },
         "run_id": {
           "$ref": "#/$defs/Uuid"
         },
