@@ -96,7 +96,7 @@ from .artifacts import ArtifactError, file_identity, named_manifest, read_bytes
 from .upload import load_uploads
 from .log_archive import ArchiveError, LogArchive, archivable_run_id, journal_window
 from .attempt import AttemptError, materialize_attempt
-from . import cpu_budget
+from . import cpu_budget, test_policy
 from .concurrency import MAX_PENDING, decide, eligible_runs, group_keys, resolve_groups
 from .diagnose import DiagnoseError, append_skip
 from .disk import (
@@ -2433,6 +2433,14 @@ class Worker:
             if p.get("untrusted_override") is True:
                 record["untrusted_override"] = True
                 record["untrusted_reason"] = p["untrusted_reason"]
+            rule = test_policy.select(
+                _event_repository(p["event"]),
+                record["input"],
+                planned["plan"],
+                datetime.now(UTC).date(),
+            )
+            if rule:
+                record["test_policy"] = rule
             actions = remote_action_records(planned["plan"])
             if actions:
                 record["input"]["actions"] = actions
@@ -3202,6 +3210,7 @@ class Worker:
             )
             for record, request in recent
         ]
+        test_policy.annotate(runs, recent, clock.date())
         running_keys = set()
         active = []
         for row in active_rows:
@@ -3376,11 +3385,32 @@ class Worker:
         error = record.get("error")
         state = github_state(record["state"], record["exit_code"], error)
         check_status, check_conclusion = check_mapping(record["state"], record["exit_code"], error)
+        policy = test_policy.effective(record, datetime.now(UTC).date())
+        if (
+            policy in test_policy.OPTIONAL
+            and record["input"].get("workflow") == test_policy.WORKFLOW
+            and context
+            in {
+                f"rookrunner/observations.yml/{record['input']['job_id']}{suffix}"
+                for suffix in ("", "/schedule")
+            }
+        ):
+            if test_policy.assertion_failure(record):
+                check_conclusion = "neutral"
+        else:
+            policy = "required"
         posted = p.get("record")
         if posted is None and not recording_check:
             if p.get("checks"):
                 return self._check_decision(
-                    record, context, status_sha, state, check_status, check_conclusion, error
+                    record,
+                    context,
+                    status_sha,
+                    state,
+                    check_status,
+                    check_conclusion,
+                    error,
+                    policy,
                 )
             if state in TERMINAL_STATUS and self._status_recorded(
                 record["run_id"], context, status_sha, state
@@ -3490,7 +3520,7 @@ class Worker:
             invalid("recorded check does not match the run")
 
     def _check_decision(
-        self, record, context, status_sha, state, check_status, check_conclusion, error
+        self, record, context, status_sha, state, check_status, check_conclusion, error, policy
     ):
         row = self.db.execute(
             "SELECT check_run_id, conclusion FROM check_posts WHERE run_id=? AND context=? AND sha=?",
@@ -3508,7 +3538,12 @@ class Worker:
             "check_status": check_status,
             "check_summary": check_summary(record["state"], record["exit_code"], error),
         }
-        if check_conclusion == "failure":
+        if policy != "required":
+            result["check_summary"] = f"{policy}: {result['check_summary']}"[:256]
+            # Never leave a pending commit status behind a neutral check.
+            if state == "pending":
+                result["check_only"] = True
+        if check_conclusion == "failure" or (check_conclusion == "neutral" and state == "failure"):
             log_row = self.db.execute(
                 "SELECT substr(log, ?) FROM runs WHERE id=?",
                 (-MAX_CHECK_TEXT_BYTES, record["run_id"]),

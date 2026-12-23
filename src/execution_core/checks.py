@@ -103,6 +103,8 @@ def post_commit_status(decision):
 
     if not isinstance(decision, dict) or decision.get("status_recorded") is True:
         return False
+    if decision.get("check_only") is True and decision.get("state") == "pending":
+        return False
     if decision.get("check_conclusion") == "neutral":
         return decision.get("state") == "error"
     return True

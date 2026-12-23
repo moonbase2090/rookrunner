@@ -25,6 +25,7 @@ The first release targets one local worker. Later designs can extend execution t
 - [Build milestones](docs/roadmap.md): implementation order and completion evidence.
 - [Install](docs/install.md): the 0.1.32 wheel and the host layout.
 - [Epics and stories](docs/planning/project-plan.md): Waypoint work breakdown, owners, and acceptance criteria.
+- [Test failure policy](docs/test-policy.md) covers required checks and reviewed exceptions.
 - [Review policy](REVIEW_POLICY.md): leaf vs trunk, proof, review and merge rules.
 
 ## Schedule

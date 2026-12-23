@@ -17,6 +17,7 @@ The no-PII rule and the authorship rules still apply. While this note is in effe
 **Trunk**: the change touches shared code that other parts depend on:
 
 - core libraries and shared modules
+- test policy changes, including reviewed exceptions in `src/execution_core/test_policy.py`
 - auth, secrets, and permissions
 - data models, schemas, and migrations
 - CI, release, and signing workflows; build configuration
