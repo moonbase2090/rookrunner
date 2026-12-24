@@ -3800,28 +3800,42 @@ class PollTests(unittest.TestCase):
         self.assertEqual(self._review_requests(), [])
         self.assertTrue(self._edit_applied())
 
-    def test_an_app_workflow_edit_waits_on_a_privileged_worker_until_the_exact_head_is_approved(
-        self,
-    ):
+    def _assert_review_warning(self, head, wording, result=None):
+        if result is None:
+            result = self._poll_app()
+        self.assertEqual(self.runs(), 1)
+        self.assertTrue(self._edit_applied())
+        record = self.worker.get(result["submitted"][0]["run_id"])
+        self.assertIs(record["untrusted_override"], True)
+        self.assertIn(wording, record["untrusted_reason"])
+        warning = next(w for w in result["warnings"] if w["reason"] == "workflow_changed")
+        self.assertEqual(warning["action"], "allowed")
+        self.assertEqual(warning["sha"], head)
+        self.assertIn(wording, warning["message"])
+        self.assertIn(".github/workflows/check.yml", warning["message"])
+        trust = [
+            json.loads(item["body"])
+            for item in self.posts()
+            if json.loads(item["body"])["context"] == "rookrunner/trust"
+        ]
+        self.assertEqual([post["state"] for post in trust], ["success"])
+        self.assertIn(wording, trust[0]["description"])
+
+    def test_privileged_app_workflow_warns_and_submits_once_before_review(self):
         head = self._app_pull()
         self.worker.network = "bridge"
-        waiting = self._poll_app()
-        message = (
-            "pull request changes a workflow file: .github/workflows/check.yml; "
-            "privileged worker, waiting for exact-head approval by the reviewers App"
-        )
-        self._assert_workflow_refused(waiting, head, message)
-        self.assertFalse(self._edit_applied())
+        self._assert_review_warning(head, "no exact-head approval by the reviewers App")
         self.server.reviews[9] = [self._review(head)]
-        landed = self._poll_app()
+        self._poll_app()
         self.assertEqual(self.runs(), 1)
-        self.assertEqual(landed["submitted"][0]["event"], "pull_request")
-        record = self.worker.get(landed["submitted"][0]["run_id"])
-        self.assertEqual(
-            record["untrusted_reason"],
-            "pull request workflow change allowed after the reviewers App approved this head SHA",
-        )
-        self.assertTrue(self._edit_applied())
+
+    def test_prior_workflow_refusal_is_cleared_without_a_new_push(self):
+        self._app_pull()
+        self.worker.network = "bridge"
+        self.poll()
+        self.assertEqual(self.runs(), 0)
+        self._poll_app()
+        self.assertEqual(self.runs(), 1)
         trust = [
             json.loads(item["body"])["state"]
             for item in self.posts()
@@ -3829,29 +3843,40 @@ class PollTests(unittest.TestCase):
         ]
         self.assertEqual(trust, ["failure", "success"])
 
-    def _assert_waits(self, head, wording):
-        refused = self._poll_app()
-        self._assert_workflow_refused(
-            refused,
-            head,
-            "pull request changes a workflow file: .github/workflows/check.yml; "
-            "privileged worker, " + wording,
-        )
-        self.assertFalse(self._edit_applied())
+    def test_unusable_review_data_warns_without_blocking_the_app(self):
+        head = self._app_pull()
+        self.worker.network = "bridge"
+        self.server.reviews[9] = ["invalid"]
+        self._assert_review_warning(head, "could not read the reviewers App verdict")
 
-    def test_an_approval_of_an_older_head_does_not_admit_the_new_head(self):
+    def test_approved_app_workflow_records_the_exact_head_approval(self):
+        head = self._app_pull()
+        self.worker.network = "bridge"
+        self.server.reviews[9] = [self._review(head)]
+        self._assert_approved_workflow()
+
+    def _assert_approved_workflow(self):
+        result = self._poll_app()
+        record = self.worker.get(result["submitted"][0]["run_id"])
+        self.assertEqual(
+            record["untrusted_reason"],
+            "pull request workflow change allowed after the reviewers App approved this head SHA",
+        )
+        self.assertTrue(record["untrusted_override"])
+
+    def test_an_approval_of_an_older_head_warns_on_the_new_head(self):
         head = self._app_pull()
         self.worker.network = "bridge"
         self.server.reviews[9] = [self._review("1" * 40)]
-        self._assert_waits(head, "waiting for exact-head approval by the reviewers App")
+        self._assert_review_warning(head, "no exact-head approval by the reviewers App")
 
-    def test_changes_requested_after_an_approval_at_the_head_keeps_it_refused(self):
+    def test_changes_requested_after_an_approval_at_the_head_warns(self):
         head = self._app_pull()
         self.worker.network = "bridge"
         self.server.reviews[9] = [self._review(head), self._review(head, "CHANGES_REQUESTED")]
-        self._assert_waits(head, "the reviewers App requested changes at this head")
+        self._assert_review_warning(head, "the reviewers App requested changes at this head")
 
-    def test_changes_requested_on_a_late_page_of_reviews_keeps_it_refused(self):
+    def test_changes_requested_on_a_late_page_of_reviews_warns(self):
         head = self._app_pull()
         self.worker.network = "bridge"
         noise = [self._review(head, "COMMENTED") for _ in range(1000)]
@@ -3860,7 +3885,7 @@ class PollTests(unittest.TestCase):
             *noise,
             self._review(head, "CHANGES_REQUESTED"),
         ]
-        self._assert_waits(head, "the reviewers App requested changes at this head")
+        self._assert_review_warning(head, "the reviewers App requested changes at this head")
         pages = [path for path in self._review_requests() if "page=11" in path]
         self.assertEqual(len(pages), 1)
 
@@ -3869,8 +3894,7 @@ class PollTests(unittest.TestCase):
         self.worker.network = "bridge"
         noise = [self._review(head, "COMMENTED") for _ in range(1000)]
         self.server.reviews[9] = [*noise, self._review(head)]
-        self._poll_app()
-        self.assertEqual(self.runs(), 1)
+        self._assert_approved_workflow()
 
     def test_more_reviews_than_the_page_limit_are_not_read_as_an_approval(self):
         head = self._app_pull()
@@ -3878,29 +3902,34 @@ class PollTests(unittest.TestCase):
         self.server.reviews[9] = [self._review(head)] + [
             self._review(head, "COMMENTED") for _ in range(100 * 100)
         ]
-        self._assert_waits(head, "the pull request has more reviews than can be read")
+        self._assert_review_warning(head, "the pull request has more reviews than can be read")
 
     def test_an_approval_after_changes_requested_runs_the_head(self):
         head = self._app_pull()
         self.worker.network = "bridge"
         self.server.reviews[9] = [self._review(head, "CHANGES_REQUESTED"), self._review(head)]
-        self._poll_app()
-        self.assertEqual(self.runs(), 1)
+        self._assert_approved_workflow()
 
     def test_a_dismissed_or_comment_review_does_not_approve(self):
         head = self._app_pull()
         self.worker.network = "bridge"
         self.server.reviews[9] = [self._review(head, "DISMISSED"), self._review(head, "COMMENTED")]
-        self._assert_waits(head, "waiting for exact-head approval by the reviewers App")
+        self._assert_review_warning(head, "no exact-head approval by the reviewers App")
 
     def test_an_approval_from_the_author_app_does_not_count(self):
         head = self._app_pull()
         self.worker.network = "bridge"
         self.server.reviews[9] = [self._review(head, user_id=self.AUTHOR_APP)]
-        self._assert_waits(head, "waiting for exact-head approval by the reviewers App")
-        # Even when the operator names the author App as its own reviewer.
-        self.poll(workflow_app_author_id=self.AUTHOR_APP, workflow_app_reviewer_id=self.AUTHOR_APP)
-        self.assertEqual(self.runs(), 0)
+        self._assert_review_warning(head, "no exact-head approval by the reviewers App")
+
+    def test_author_configured_as_reviewer_still_warns(self):
+        head = self._app_pull()
+        self.worker.network = "bridge"
+        self.server.reviews[9] = [self._review(head, user_id=self.AUTHOR_APP)]
+        result = self.poll(
+            workflow_app_author_id=self.AUTHOR_APP, workflow_app_reviewer_id=self.AUTHOR_APP
+        )
+        self._assert_review_warning(head, "no exact-head approval by the reviewers App", result)
 
     def test_a_reviewer_that_copies_the_reviewers_login_is_not_the_reviewers_app(self):
         head = self._app_pull()
@@ -3909,19 +3938,14 @@ class PollTests(unittest.TestCase):
             self._review(head, user_id=4242),
             self._review(head, kind="User"),
         ]
-        self._assert_waits(head, "waiting for exact-head approval by the reviewers App")
+        self._assert_review_warning(head, "no exact-head approval by the reviewers App")
 
-    def test_a_privileged_worker_without_a_configured_reviewers_app_refuses(self):
+    def test_a_privileged_worker_without_a_configured_reviewers_app_warns(self):
         head = self._app_pull()
         self.worker.network = "bridge"
         self.server.reviews[9] = [self._review(head)]
-        refused = self.poll(workflow_app_author_id=self.AUTHOR_APP)
-        self._assert_workflow_refused(
-            refused,
-            head,
-            "pull request changes a workflow file: .github/workflows/check.yml; "
-            "privileged worker, no reviewers App is configured",
-        )
+        result = self.poll(workflow_app_author_id=self.AUTHOR_APP)
+        self._assert_review_warning(head, "no reviewers App is configured", result)
 
     def test_an_unknown_worker_privilege_is_treated_as_privileged(self):
         head = self._app_pull()
@@ -3934,7 +3958,7 @@ class PollTests(unittest.TestCase):
                 result = {key: value for key, value in result.items() if key != "privileges"}
             return result
 
-        refused = poll_once(
+        result = poll_once(
             repository="acme/demo",
             clone=self.clone,
             jobs=[JOB],
@@ -3947,12 +3971,7 @@ class PollTests(unittest.TestCase):
             workflow_app_reviewer_id=self.REVIEWER_APP,
         )
         self.assertTrue(calls)
-        self._assert_workflow_refused(
-            refused,
-            head,
-            "pull request changes a workflow file: .github/workflows/check.yml; "
-            "privileged worker, waiting for exact-head approval by the reviewers App",
-        )
+        self._assert_review_warning(head, "no exact-head approval by the reviewers App", result)
 
     def test_every_privilege_the_worker_holds_makes_it_privileged(self):
         for name, value in (
