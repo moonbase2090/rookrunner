@@ -156,10 +156,10 @@ python -m execution_core --state <worker-state> poll ... \
   --workflow-app-reviewer-id <reviewers-app-bot-id>
 ```
 
-Find an id with `gh api users/<app-slug>%5Bbot%5D --jq .id`. On a worker
-with none of `--network bridge`, `--docker-socket`, `--secrets`, `--app-key`,
-`--oidc-issuer`, `--passwordless-sudo`, and `--job-privileges`, the pull
-request runs. On any other worker it runs only after the reviewers App
-approves the exact head SHA. The worker must be on an engine whose
-`worker.describe` reports `privileges`; an older engine counts as privileged.
+Find an id with `gh api users/<app-slug>%5Bbot%5D --jq .id`. The reviewer
+id is optional. Setting the author id allows eligible workflow edits to run
+before review, including on workers with access to secrets or Docker.
+Privileged workers warn in `rookrunner/trust` when the reviewers App has
+no verified approval for the current head. Workers with unknown privileges
+also warn.
 Neither id is stored, and omitting the author id leaves the rule off.

@@ -1538,19 +1538,16 @@ def main():
         type=int,
         help=(
             "numeric GitHub account id of the App bot whose same-repository pull "
-            "requests may change a workflow file. On a worker with no network, "
-            "docker socket, secrets, app key, oidc, sudo, or job privileges the "
-            "change runs. On any other worker it runs only after an approving "
-            "review of the exact head by --workflow-app-reviewer-id."
+            "requests may change a workflow file. Privileged workers warn and run "
+            "when the current head lacks reviewer approval."
         ),
     )
     poll.add_argument(
         "--workflow-app-reviewer-id",
         type=int,
         help=(
-            "numeric GitHub account id of the reviewers App bot whose approval "
-            "of the exact head lets a privileged worker run the author App's "
-            "workflow change. It must differ from --workflow-app-author-id."
+            "numeric GitHub account id of the reviewers App bot for advisory "
+            "reviews. It must differ from --workflow-app-author-id."
         ),
     )
     poll.add_argument(

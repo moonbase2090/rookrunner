@@ -596,8 +596,9 @@ _PR_WORKFLOW_ASSOCIATIONS = frozenset({"COLLABORATOR", "MEMBER", "OWNER"})
 _PR_WORKFLOW_PERMISSIONS = frozenset({"admin", "maintain", "write"})
 _WORKFLOW_DIR = ".github/workflows/"
 _REVIEW_PAGES = 100
-_APP_REVIEW_WAITING = {
-    "waiting": "waiting for exact-head approval by the reviewers App",
+_APP_REVIEW_WARNINGS = {
+    "unavailable": "could not read the reviewers App verdict",
+    "waiting": "no exact-head approval by the reviewers App",
     "changes": "the reviewers App requested changes at this head",
     "unconfigured": "no reviewers App is configured",
     "unreadable": "the pull request has more reviews than can be read",
@@ -2931,45 +2932,41 @@ class Pass:
         return self._privileged
 
     def _accept_app_workflow(self, number, head_sha, paths):
-        """Decide a workflow change by the configured App. Same return as ``_accept_pr_workflow``.
+        """Run the configured App's workflow change with an audited override.
 
-        A sandboxed worker runs it. A privileged one waits for an approving
-        review of this exact head by the reviewers App. The refusal is
-        asked again each pass, so the pass after the approval runs it.
+        On privileged workers review is advisory. Keep the normal rate-limit
+        stop and the override that excludes these jobs from identity tokens.
         """
-
-        shown = _show_paths(paths)
-        if not self._worker_privileged():
-            reason = (
-                "pull request workflow change allowed for the configured App on a sandboxed worker"
-            )
-            approved = True
-            message = f"{reason}: {shown}"
-        else:
-            verdict = self._reviewers_verdict(number, head_sha)
+        reason = "pull request workflow change allowed for the configured App on a sandboxed worker"
+        warning = None
+        if self._worker_privileged():
+            try:
+                verdict = self._reviewers_verdict(number, head_sha)
+            except PollError as error:
+                if error.kind != "API_REJECTED":
+                    raise
+                verdict = "unavailable"
             if verdict is _STOPPED:
                 return None, None
-            approved = verdict == "approved"
-            reason = "pull request workflow change allowed after the reviewers App approved this head SHA"
-            message = f"{reason}: {shown}"
-            if not approved:
-                message = (
-                    f"pull request changes a workflow file: {shown}; privileged worker, "
-                    + _APP_REVIEW_WAITING[verdict]
-                )
-        entry = {
-            "number": number,
-            "sha": head_sha,
-            "action": "allowed" if approved else "refused",
-            "reason": "workflow_changed",
-            "message": message,
-        }
-        if approved:
-            self.result["warnings"].append(entry)
+            if verdict == "approved":
+                reason = "pull request workflow change allowed after the reviewers App approved this head SHA"
+            else:
+                warning = f"Warning: privileged worker, {_APP_REVIEW_WARNINGS[verdict]}"
+                reason = f"pull request workflow change allowed for the configured App. {warning}"
+        self.result["warnings"].append(
+            {
+                "number": number,
+                "sha": head_sha,
+                "action": "allowed",
+                "reason": "workflow_changed",
+                "message": f"{reason}: {_show_paths(paths)}",
+            }
+        )
+        if warning:
+            self._post_trust(number, head_sha, "success", warning)
+        else:
             self._clear_refusal_status(number, head_sha)
-            return True, reason
-        self._record_workflow_refusal(number, head_sha, "workflow_changed", entry)
-        return False, None
+        return True, reason
 
     def _reviewers_verdict(self, number, head_sha):
         """Return ``approved``, ``changes``, ``waiting``, ``unconfigured``, ``unreadable``, or ``_STOPPED``.

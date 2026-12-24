@@ -242,22 +242,22 @@ head.
 
 A workflow-file change by one GitHub App can run without naming an
 association. Give the poll `--workflow-app-author-id` with the App bot
-account's numeric user id, and `--workflow-app-reviewer-id` with the
+account's numeric user id. Optionally set `--workflow-app-reviewer-id` to the
 reviewers App bot's numeric user id. Ids are compared as numbers. A login,
 including one that copies an App's name, grants nothing. Only a
 same-repository pull request whose author is a bot with the author id
 qualifies. A fork, another App and a person stay refused. The commit
-identity checks still apply to every commit. On a worker that reports no
-privileges in `worker.describe` (no `--network bridge`, `--docker-socket`,
-`--secrets`, `--app-key`, `--oidc-issuer`, `--passwordless-sudo`, or
-`--job-privileges`) the pull request runs. On any other worker it runs only
-when the reviewers App has an approving review of exactly the current head
-SHA. A later request for changes at that head, a dismissed review, a comment,
-a review of another head, and a review by the author App all do not count.
-The poll asks again on every pass, so the pass after the approval runs the
-pull request. A worker that does not report its privileges, a worker that
-cannot be asked, and a placed poll count as privileged. The refusal status
-says it is waiting for the approval. `--allow-untrusted` and
+identity checks still apply to every commit. The poll starts eligible jobs without
+waiting for review. On privileged workers this means the configured App
+can run changed workflow code with the worker's privileges before review.
+
+If the reviewers App has no current approval for the exact head SHA, the
+poll records a warning in the run and in the successful `rookrunner/trust`
+status on privileged workers. This includes missing reviewer configuration,
+unavailable reviews and a later request for changes. Job results are separate.
+The poll treats workers as privileged unless `worker.describe` reports an
+empty privilege list. Placed polls always count as privileged.
+`--allow-untrusted` and
 `--allow-pr-workflow-sha` still override one exact head. The ids are poll
 flags and are not stored.
 
