@@ -23,7 +23,7 @@ decision:
 | [Options PR #77](https://github.com/moonbase2090/rookrunner/pull/77), commit `50c6fe4` | Two socket clients: terminal and a static HTML writer. The HTML writer exits; its file cannot refresh or send controls. Neither option binds a port. |
 | [Inspect PR #78](https://github.com/moonbase2090/rookrunner/pull/78), commit `e15c1c2` | The PR explicitly records the terminal choice and removes `dashboard-html`. This is direct historical evidence of selection, not an inference from today's code. |
 | [Cancel PR #79](https://github.com/moonbase2090/rookrunner/pull/79) | Adds cancel and reconnect behavior to the terminal client. |
-| Owner decision, October 24 | The dashboard is read-only and may be reached remotely through Cloudflare Tunnel and Cloudflare Access backed by Microsoft Entra ID. Use organization work accounts, with optional group restriction. Moonbase operates the Tunnel and identity setup. No inbound ports are opened. Cancel and rerun remain deferred pending security review. |
+| Owner decision, October 24 | The dashboard is read-only and may be reached remotely through Cloudflare Tunnel and Cloudflare Access backed by Microsoft Entra ID. Use organization work accounts, with optional group restriction. The Foreman operates the Tunnel and identity setup. No inbound ports are opened. Cancel and rerun remain deferred pending security review. |
 | [Status page, October 9](status-page.md) | A separate read-only HTTP status page. The worker still has no network listener. The October 24 dashboard access decision above applies to this design. |
 
 The requested Graphite-style comparison is inspiration for this proposal.
@@ -73,7 +73,7 @@ comparison and owner selection.
 A web adapter would call allowlisted worker socket methods. Cloudflare Tunnel
 provides outbound connectivity for remote viewing, with Cloudflare Access
 authenticating organization work accounts through Microsoft Entra ID and an
-optional group restriction. Moonbase handles that service setup. The worker
+optional group restriction. The Foreman handles that service setup. The worker
 continues to expose only its existing local transport, and no inbound ports
 are opened. The dashboard remains read-only. Cancel and rerun stay deferred
 pending security review.
@@ -239,7 +239,7 @@ cannot reproduce this mode mismatch. No renderer code changes in this PR.
 
 | Phase | Boundary and acceptance before proceeding |
 | --- | --- |
-| 0. Owner design decision | Network and read-only access direction accepted: Cloudflare Tunnel and Access with Microsoft Entra ID, organization work accounts and optional group restriction. Moonbase owns setup. Visual selection and browser writes remain open; this document alone does not authorize code. |
+| 0. Owner design decision | Network and read-only access direction accepted: Cloudflare Tunnel and Access with Microsoft Entra ID, organization work accounts and optional group restriction. The Foreman owns setup. Visual selection and browser writes remain open; this document alone does not authorize code. |
 | 1. Contracts and terminal repair | Specify schemas, unknown/provenance fields, grouping, health and retention policies. Deliver the isolated raw-mode fix with failing-before/passing-after PTY and clean-environment proof. |
 | 2. Read-only runnable options | Compare TUI and web using the same queued/running/failed/lost/stale examples. Owner selects visuals after running both. Prove authenticated remote viewing and escaped logs; no browser writes. |
 | 3. Engine progress and inspection | Show real job/step transitions and elapsed time before completion; reconnect across paged logs without duplicates/gaps, search masked bytes across page boundaries, and preserve selection. CLI/MCP/UI agree on one recorded snapshot/outcome. |
