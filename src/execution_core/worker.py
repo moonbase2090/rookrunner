@@ -1435,6 +1435,16 @@ class Worker:
         with self.guard:
             self.execution_error = "scheduler stopped; restart worker to reconcile runs"
 
+    @contextlib.contextmanager
+    def _claim_guard(self):
+        with self.guard:
+            try:
+                yield
+            except Exception:
+                # Publish the failure before another slot can acquire the lock.
+                self._scheduler_failed()
+                raise
+
     def execute_queue(self):
         idle_wait = _IDLE_WAIT_MIN
         while not self.stop.is_set():
@@ -1442,7 +1452,7 @@ class Worker:
             picked = None
             with self.queue_changed:
                 generation = self.queue_generation
-            with self.guard:
+            with self._claim_guard():
                 if self.execution_error is not None:
                     return
                 picked = self._select_queued(conflicts_with_unresolved(self.unresolved))
