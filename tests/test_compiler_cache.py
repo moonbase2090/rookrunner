@@ -69,9 +69,28 @@ class LocateTests(unittest.TestCase):
         mode = stat.S_IMODE(found.wrapper.stat().st_mode)
         self.assertEqual(mode, 0o555)
         text = found.wrapper.read_text()
+        self.assertTrue(text.startswith("#!/bin/bash\n"))
         self.assertIn(f'exec "{TOOL_PATH}" "$@"', text)
         self.assertTrue(text.rstrip().endswith('exec "$@"'))
         self.assertEqual(found.binary, Path(os.path.realpath(self.root / "sccache")))
+
+    def test_wrapper_preserves_hyphenated_cargo_bin_exe_env_vars(self):
+        found = locate(self.state, _tool(self.root))
+        self.assertIsNotNone(found)
+        env = {**os.environ, "CARGO_BIN_EXE_example-tool": "/tmp/example-tool"}
+        done = subprocess.run(
+            [
+                str(found.wrapper),
+                "python3",
+                "-c",
+                "import os; print(os.environ.get('CARGO_BIN_EXE_example-tool', ''))",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(done.stdout.strip(), "/tmp/example-tool")
 
     def test_the_binary_is_found_on_the_path_when_the_operator_names_none(self):
         tool = _tool(self.root)
@@ -552,6 +571,36 @@ class JobTests(unittest.TestCase):
         seen = self._seen(self._job(_COMPILE, mount, tool=broken))
         self.assertEqual(seen["out"], "compiled")
         self.assertEqual(seen["entries"], "0")
+
+    def test_wrapper_works_without_python3_on_path_and_preserves_hyphenated_env(self):
+        # Use a #!/bin/bash stand-in so the container's /bin/sh (dash) does not
+        # strip the hyphenated variable inside the test fake itself.
+        bash_fake = self.root / "sccache-bash"
+        bash_fake.write_text(
+            _FAKE.format(version=_VERSION_OK).replace("#!/bin/sh", "#!/bin/bash", 1)
+        )
+        bash_fake.chmod(0o755)
+        bash_tool = locate(self.root / "bash-tool-state", bash_fake)
+        self.assertIsNotNone(bash_tool)
+        workflow = (
+            "on: push\n"
+            "jobs:\n"
+            "  build:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    steps:\n"
+            "      - run: |\n"
+            "          mkdir -p /tmp/no-py\n"
+            "          for b in bash sh env echo date mv; do\n"
+            '            p="$(command -v "$b")" && ln -sf "$p" "/tmp/no-py/$b"\n'
+            "          done\n"
+            '          out="$(PATH=/tmp/no-py env CARGO_BIN_EXE_my-tool=/tmp/my-tool "$RUSTC_WRAPPER" env)"\n'
+            '          printf "has_py=%s\\n" "$(PATH=/tmp/no-py command -v python3 || true)" > "$GITHUB_WORKSPACE/seen.txt"\n'
+            '          printf "tool_env=%s\\n" "$(printf "%s\\n" "$out" | grep "^CARGO_BIN_EXE_my-tool=")" >> "$GITHUB_WORKSPACE/seen.txt"\n'
+        )
+        mount = self._mount()
+        seen = self._seen(self._job(workflow, mount, tool=bash_tool))
+        self.assertEqual(seen["has_py"], "")
+        self.assertEqual(seen["tool_env"], "CARGO_BIN_EXE_my-tool=/tmp/my-tool")
 
     def test_jobs_running_at_once_each_get_their_own_directory_and_all_entries_are_merged(self):
         mount = self._mount()

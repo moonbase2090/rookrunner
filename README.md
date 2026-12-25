@@ -136,10 +136,11 @@ step conditions alike. A workflow that sets its own `RUSTC_WRAPPER` (or
 `CARGO_BUILD_RUSTC_WRAPPER`) or asks for incremental compilation
 (`CARGO_INCREMENTAL` or `CARGO_BUILD_INCREMENTAL` other than 0, a
 `CARGO_PROFILE_*_INCREMENTAL` of `true` or `1`, or `incremental` in
-`RUSTFLAGS`) keeps its own settings and gets none of the four. The wrapper
-runs the compiler directly when `sccache` cannot start in the image, so the
-cache never fails a build. `worker --no-compiler-cache` turns it off. It is on
-by default.
+`RUSTFLAGS`) keeps its own settings and gets none of the four. The wrapper uses
+`/bin/bash` (preserving hyphenated `CARGO_BIN_EXE_*` environment variables that
+`dash` strips; the job image must provide `/bin/bash`) and runs the compiler
+directly when `sccache` cannot start in the image, so the cache never fails a
+build. `worker --no-compiler-cache` turns it off. It is on by default.
 
 ## Stuck submissions
 

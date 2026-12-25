@@ -24,9 +24,11 @@ worker finds one on its `PATH`. The job sees it read-only. A worker without a
 usable binary runs jobs with no compiler cache and no error.
 
 Cargo runs `RUSTC_WRAPPER` as `wrapper rustc args`. The wrapper the engine
-mounts runs `sccache` when it starts in the job's image and runs the compiler
-directly when it does not (a binary for another architecture, a missing
-library), so a cache problem can never fail a build.
+mounts uses `/bin/bash` (which preserves hyphenated `CARGO_BIN_EXE_*`
+environment variables that `dash` strips) to run `sccache` when it starts in
+the job's image and runs the compiler directly when it does not (a binary for
+another architecture, a missing library), so a cache problem can never fail a
+build. The job image must provide `/bin/bash`.
 
 Everything the engine sets is a default a workflow may replace. A workflow
 that sets its own `RUSTC_WRAPPER` (or cargo's `CARGO_BUILD_RUSTC_WRAPPER`)
@@ -68,9 +70,10 @@ DEFAULT_KEYS = (
 )
 _VERSION = re.compile(rb"sccache \d+\.\d+")
 _WRAPPER = (
-    "#!/bin/sh\n"
+    "#!/bin/bash\n"
     "# Run by cargo as: rustc-wrapper rustc ARGS. Use sccache when it starts here,\n"
-    "# the compiler itself when it does not.\n"
+    "# the compiler itself when it does not. bash preserves hyphenated\n"
+    "# CARGO_BIN_EXE_* env vars that /bin/sh (dash) strips.\n"
     f'if "{TOOL_PATH}" --version >/dev/null 2>&1; then\n'
     f'    exec "{TOOL_PATH}" "$@"\n'
     "fi\n"
