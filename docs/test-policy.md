@@ -32,6 +32,12 @@ that needs exclusive access to a resource can still be advisory.
    in earlier steps. Reserve exit 1 from the test command for assertion
    failures. Report tool errors with another exit code. The worker cannot
    distinguish two causes of exit 1 within one command.
+   Do not use an action that declares a `post` entry in an observation job.
+   Post steps run after the last listed step and their records follow it, so
+   the test step is no longer the last record and the job always reports
+   failure, whether the test or the cleanup failed. That is deliberate: a
+   failed cleanup is never excused. Do cleanup inside the test command
+   instead, or leave the job required.
 3. Read `input.plan_digest` from the baseline's `run.get` result. Propose a
    reviewed entry in `src/execution_core/test_policy.py`. For example, replace
    the placeholder with the observed digest and use your actual review and ticket.
@@ -55,6 +61,22 @@ that needs exclusive access to a resource can still be advisory.
    plan digest requires new review. Remove the entry to restore required
    behavior for new submissions. Quarantine ends at 00:00 UTC on the stated
    date, including for jobs still running. Finished results keep their decision.
+
+## Roll out in order
+
+Update every GitHub App poller before the first worker, and register no
+exception until both are updated everywhere. A decision for an optional job
+that is still pending carries `check_only`, which tells the poller to post
+only the check. An older poller ignores that field and posts a pending commit
+status. If the job then finishes neutral, no commit status follows, and the
+pending one stays on the commit. With an empty registry no decision carries
+the field, so an updated worker is safe beside an older poller until the
+first entry is registered.
+
+`tests/test_observation_run.py` runs observation jobs in containers through a
+worker and reads the decisions: a failed test with a matching rule is neutral
+and leaves no pending status, and the same failure without a rule, a failed
+setup step, a tool error and any job with a post step all report failure.
 
 ## Interpret results
 
