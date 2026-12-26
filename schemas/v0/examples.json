@@ -470,5 +470,97 @@
       }
     },
     "valid": true
+  },
+  {
+    "name": "run.progress",
+    "definition": "Request",
+    "value": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "method": "run.progress",
+      "params": {
+        "run_id": "00000000-0000-4000-8000-000000000001"
+      }
+    },
+    "valid": true
+  },
+  {
+    "name": "events.subscribe",
+    "definition": "Request",
+    "value": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "method": "events.subscribe",
+      "params": {
+        "after_seq": 0,
+        "include_logs": false
+      }
+    },
+    "valid": true
+  },
+  {
+    "name": "run.progress response",
+    "definition": "run.progress.response",
+    "value": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "result": {
+        "run_id": "00000000-0000-4000-8000-000000000001",
+        "repository": "moonbase2090/lightwell",
+        "workflow": ".github/workflows/check.yml",
+        "job_id": "check",
+        "state": "running",
+        "started_at": "2026-09-23T00:00:00.000001+00:00",
+        "finished_at": null,
+        "step_index": 0,
+        "step_count": 2,
+        "current_step": "Run tests",
+        "current_test": "tests::smoke",
+        "tests": {
+          "passed": 1,
+          "failed": 0,
+          "skipped": 0
+        },
+        "steps": [
+          {
+            "index": 0,
+            "id": "test",
+            "name": "Run tests",
+            "job_id": "check",
+            "status": "running",
+            "exit_code": null,
+            "started_at": "2026-09-23T00:00:00.000002+00:00",
+            "finished_at": null
+          }
+        ]
+      }
+    },
+    "valid": true
+  },
+  {
+    "name": "events.subscribe response",
+    "definition": "events.subscribe.response",
+    "value": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "result": {
+        "seq": 1,
+        "active_runs": [],
+        "events": [
+          {
+            "seq": 1,
+            "ts": "2026-09-23T00:00:00.000001+00:00",
+            "type": "run.started",
+            "run_id": "00000000-0000-4000-8000-000000000001",
+            "repository": "moonbase2090/lightwell",
+            "data": {
+              "workflow": ".github/workflows/check.yml",
+              "job_id": "check"
+            }
+          }
+        ]
+      }
+    },
+    "valid": true
   }
 ]
