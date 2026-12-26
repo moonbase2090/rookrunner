@@ -72,6 +72,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import select
 import shutil
 import signal
 import socket
@@ -99,6 +100,7 @@ from .attempt import AttemptError, materialize_attempt
 from . import cpu_budget, test_policy
 from .concurrency import MAX_PENDING, decide, eligible_runs, group_keys, resolve_groups
 from .diagnose import DiagnoseError, append_skip
+from .events import EventBus, summary_progress
 from .disk import (
     DEFAULT_DISK_BUDGET,
     FINISHED_RUN_FOLDER_COUNT,
@@ -777,6 +779,9 @@ class Worker:
         self.queue_generation = 0
         self.archive_thread = None
         self.archive_last_error = None
+        self.events = EventBus()
+        self._subscriber_lock = threading.Lock()
+        self._subscriber_threads = set()
         self.socket_path = self.state / "worker.sock"
         self.state_usage = None
         self.engine_manifest = None
@@ -1016,9 +1021,14 @@ class Worker:
 
     def close(self):
         self.stop.set()
+        self.events.close_all("WORKER_STOPPING")
         with self.queue_changed:
             self.queue_changed.notify_all()
         self.archive_wake.set()
+        with self._subscriber_lock:
+            subscriber_threads = list(self._subscriber_threads)
+        for thread in subscriber_threads:
+            thread.join(timeout=2)
         if self.archive_thread is not None:
             self.archive_thread.join()
             self.archive_thread = None
@@ -1369,6 +1379,7 @@ class Worker:
             identity = current.get("attempt_id") or current["run_id"]
             if identity not in self.retained:
                 self.retained[identity] = self.unresolved.get(identity)
+            self._emit_run_finished(current)
             return current
 
     def save(self, record):
@@ -1468,6 +1479,7 @@ class Worker:
                             self.live[record["run_id"]] = lease
                         with self.db:
                             self.save(record)
+                        self._emit_run_started(record, request)
                     else:
                         self._fail_unclaimed(record)
                         picked = None
@@ -1541,6 +1553,7 @@ class Worker:
         )
         self.save(current)
         self._release_finished_attempt(current)
+        self._emit_run_finished(current)
 
     def _select_queued(self, fixture_only):
         """Return the next queued run that is not waiting on its own group."""
@@ -1656,6 +1669,7 @@ class Worker:
             record.update(finished_at=now(), cleanup="confirmed_no_external_resources")
             self.save(record)
             self._release_finished_attempt(record)
+            self._emit_run_finished(record, request)
 
     def _fail_unclaimed(self, record, message="queued run is not executable"):
         record.update(
@@ -1670,6 +1684,7 @@ class Worker:
         with self.db:
             self.save(record)
         self._release_finished_attempt(record)
+        self._emit_run_finished(record)
 
     def _execute_workflow(self, record, request, lease):
         attempt_root = Path(self.state) / "attempts" / record["attempt_id"]
@@ -1816,6 +1831,28 @@ class Worker:
         compiler_dir = self._begin_compiler_job(cache_mount)
         merge_compiler = False
         watch = _BudgetWatch(self, owner).start()
+        run_id = record["run_id"]
+        repository = _event_repository(event)
+
+        def _on_run_event(event_type, data):
+            if event_type == "log.line":
+                self.events.emit_log_line(
+                    run_id=run_id,
+                    repository=repository,
+                    job_id=data.get("job_id"),
+                    step_index=data.get("step_index"),
+                    step_name=data.get("step_name"),
+                    stream=data.get("stream", "stdout"),
+                    line=data.get("line", ""),
+                )
+            else:
+                self.events.publish(
+                    event_type,
+                    run_id=run_id,
+                    repository=repository,
+                    data=data,
+                )
+
         try:
             outcome = run_job(
                 snapshot,
@@ -1858,6 +1895,7 @@ class Worker:
                 package_cache=cache_mount,
                 compiler_cache=None if compiler_dir is None else self.compiler_cache,
                 compiler_dir=compiler_dir,
+                on_event=_on_run_event,
             )
             # Entries from a run that was cancelled or timed out may be half
             # written, so only a run that ended by itself adds to the unit.
@@ -1899,6 +1937,7 @@ class Worker:
                     self.save(current)
                     self._delete_ownership(current.get("attempt_id"))
                     self._release_finished_attempt(current)
+                    self._emit_run_finished(current)
                     return
             # The cancel commit takes the lock after the stop. Wait without
             # holding it so that commit can land before another job starts.
@@ -1967,6 +2006,7 @@ class Worker:
         self.save(current)
         self._delete_ownership(current.get("attempt_id"))
         self._release_finished_attempt(current)
+        self._emit_run_finished(current)
 
     def _release_finished_attempt(self, record):
         """Remove a finished attempt directory. The run record stays.
@@ -2147,6 +2187,7 @@ class Worker:
             self.live.pop(current["run_id"], None)
             self._delete_ownership(current.get("attempt_id"))
             self._release_finished_attempt(current)
+            self._emit_run_finished(current)
             return current
 
     def _commit_lost(self, record, container_name):
@@ -2170,6 +2211,7 @@ class Worker:
             self.save(current)
             self.live.pop(current["run_id"], None)
             self.unresolved[current.get("attempt_id") or current["run_id"]] = container_name
+            self._emit_run_finished(current)
             return current
 
     def submit_workflow(self, p):
@@ -3101,7 +3143,134 @@ class Worker:
             return self.status_view()
         if method == "poll.record":
             return self.record_poll(p)
+        if method == "run.progress":
+            return self.run_progress(p)
+        if method == "events.subscribe":
+            after_seq, run_id, repository, include_logs = self._parse_subscribe_params(p)
+            subscriber, snapshot = self.events.subscribe(
+                after_seq=after_seq,
+                run_id=run_id,
+                repository=repository,
+                include_logs=include_logs,
+            )
+            self.events.unsubscribe(subscriber)
+            return snapshot
         raise Fault("METHOD_NOT_FOUND", "unknown method")
+
+    def _run_repository(self, run_id, request=None):
+        if request is None and self.db is not None:
+            row = self.db.execute("SELECT request FROM runs WHERE id=?", (run_id,)).fetchone()
+            if row is not None:
+                request = self._stored_object(row[0])
+        if isinstance(request, dict):
+            _event_name, event = _request_event(request)
+            return _event_repository(event)
+        return None
+
+    def _emit_run_started(self, record, request=None):
+        workflow, job_id = _workflow_fields(record)
+        self.events.publish(
+            "run.started",
+            run_id=record["run_id"],
+            repository=self._run_repository(record["run_id"], request),
+            data={
+                "workflow": workflow,
+                "job_id": job_id,
+                "started_at": record.get("started_at"),
+                "kind": (record.get("input") or {}).get("kind"),
+            },
+        )
+
+    def _emit_run_finished(self, record, request=None):
+        self.events.publish(
+            "run.finished",
+            run_id=record["run_id"],
+            repository=self._run_repository(record["run_id"], request),
+            data={
+                "state": record.get("state"),
+                "exit_code": record.get("exit_code"),
+                "finished_at": record.get("finished_at"),
+                "error": record.get("error"),
+            },
+        )
+
+    def _parse_subscribe_params(self, p):
+        fields(p, (), ("after_seq", "run_id", "repository", "include_logs"))
+        after_seq = (
+            integer(p["after_seq"], 0, MAX_OFFSET, "after_seq") if "after_seq" in p else None
+        )
+        run_id = p.get("run_id")
+        if run_id is not None and (
+            not isinstance(run_id, str) or not _ATTEMPT_ID.fullmatch(run_id)
+        ):
+            invalid("run_id must be a UUID")
+        repository = p.get("repository")
+        if repository is not None and not _owner_name(repository):
+            invalid("repository is not owner/name")
+        include_logs = p.get("include_logs", False)
+        if type(include_logs) is not bool:
+            invalid("include_logs must be a boolean")
+        return after_seq, run_id, repository, include_logs
+
+    def run_progress(self, p):
+        fields(p, ("run_id",))
+        try:
+            record = self.get(p["run_id"])
+            request = None
+            row = self.db.execute(
+                "SELECT request FROM runs WHERE id=?", (record["run_id"],)
+            ).fetchone()
+            if row is not None:
+                request = self._stored_object(row[0])
+        except Fault as fault:
+            if fault.kind != "RUN_NOT_FOUND":
+                raise
+            archived = self._archived(p["run_id"], fault)
+            record = archived["record"]
+            request = archived.get("request")
+        live = self.events.progress(record["run_id"])
+        if live is not None:
+            if record.get("state") in TERMINAL and live["state"] not in TERMINAL:
+                live["state"] = record["state"]
+                live["finished_at"] = record.get("finished_at")
+            return live
+        workflow, job_id = _workflow_fields(record)
+        repository = self._run_repository(record["run_id"], request)
+        stored_steps = record.get("steps")
+        steps = []
+        if isinstance(stored_steps, list):
+            for step in stored_steps:
+                if not isinstance(step, dict):
+                    continue
+                steps.append(
+                    {
+                        "index": step.get("index", len(steps)),
+                        "id": step.get("id"),
+                        "name": step.get("name"),
+                        "job_id": step.get("job_id") or job_id,
+                        "status": step.get("status", "skipped"),
+                        "exit_code": step.get("exit_code")
+                        if type(step.get("exit_code")) is int
+                        else None,
+                        "started_at": None,
+                        "finished_at": None,
+                    }
+                )
+        return {
+            "run_id": record["run_id"],
+            "repository": repository,
+            "workflow": workflow,
+            "job_id": job_id,
+            "state": record["state"],
+            "started_at": record.get("started_at"),
+            "finished_at": record.get("finished_at"),
+            "step_index": steps[-1]["index"] if steps else None,
+            "step_count": len(steps) if steps else None,
+            "current_step": None,
+            "current_test": None,
+            "tests": {"passed": 0, "failed": 0, "skipped": 0},
+            "steps": steps,
+        }
 
     def _metadata(self, key):
         row = self.db.execute("SELECT value FROM metadata WHERE key=?", (key,)).fetchone()
@@ -3141,7 +3310,7 @@ class Worker:
         duration, seconds = _duration(record, clock)
         state = record.get("state")
         exit_code = record.get("exit_code")
-        return {
+        row = {
             "run_id": record["run_id"],
             "run_number": record["run_number"],
             "repository": repository,
@@ -3159,6 +3328,11 @@ class Worker:
             "duration_seconds": seconds,
             "check_url": _check_url(repository, checks),
         }
+        if state == "running":
+            live = summary_progress(self.events.progress(record["run_id"]))
+            if live is not None:
+                row["progress"] = live
+        return row
 
     def status_view(self):
         """Return the read-only worker, poll, run, queue, and group view."""
@@ -3588,6 +3762,10 @@ class Worker:
             raise Fault("VERSION_UNSUPPORTED", "only protocol version 0 is supported")
 
     def response(self, raw):
+        reply, _subscriber = self._handle_request(raw, stream=False)
+        return reply
+
+    def _handle_request(self, raw, *, stream=False):
         request_id = None
         try:
             try:
@@ -3610,6 +3788,18 @@ class Worker:
             request_id = request["id"]
             method = request["method"]
             params = request.get("params", {})
+            if method == "events.subscribe" and stream:
+                with self.guard:
+                    after_seq, run_id, repository, include_logs = self._parse_subscribe_params(
+                        params
+                    )
+                    subscriber, snapshot = self.events.subscribe(
+                        after_seq=after_seq,
+                        run_id=run_id,
+                        repository=repository,
+                        include_logs=include_logs,
+                    )
+                return {"jsonrpc": "2.0", "id": request_id, "result": snapshot}, subscriber
             # run.cancel stops a container outside this lock. Its commit takes
             # the lock again and keeps a terminal result that landed mid-stop.
             if method == "run.cancel":
@@ -3624,23 +3814,84 @@ class Worker:
             else:
                 with self.guard:
                     result = self.dispatch(method, params)
-            return {"jsonrpc": "2.0", "id": request_id, "result": result}
+            return {"jsonrpc": "2.0", "id": request_id, "result": result}, None
         except Fault as error:
-            return error_response(request_id, error)
+            return error_response(request_id, error), None
         except sqlite3.Error as error:
             if getattr(error, "sqlite_errorcode", None) == sqlite3.SQLITE_FULL:
-                return error_response(
-                    request_id,
-                    Fault("STORAGE_FULL", _STORAGE_FULL),
+                return (
+                    error_response(
+                        request_id,
+                        Fault("STORAGE_FULL", _STORAGE_FULL),
+                    ),
+                    None,
                 )
-            return error_response(
-                request_id, Fault("INTERNAL_ERROR", "worker storage operation failed")
+            return (
+                error_response(
+                    request_id, Fault("INTERNAL_ERROR", "worker storage operation failed")
+                ),
+                None,
             )
         except Exception:
             # Never include database paths, query text, or submitted contents in errors.
-            return error_response(
-                request_id, Fault("INTERNAL_ERROR", "worker could not process request")
+            return (
+                error_response(
+                    request_id, Fault("INTERNAL_ERROR", "worker could not process request")
+                ),
+                None,
             )
+
+    def _start_subscriber_stream(self, client, initial_reply, subscriber):
+        def _run():
+            try:
+                client.settimeout(2.0)
+                client.sendall((canonical(initial_reply) + "\n").encode())
+                while True:
+                    kind, payload = subscriber.pop(timeout=0.5)
+                    if kind == "timeout":
+                        if self.stop.is_set():
+                            break
+                        readable, _, _ = select.select([client], [], [], 0)
+                        if readable:
+                            try:
+                                peek = client.recv(1, socket.MSG_PEEK)
+                            except OSError:
+                                break
+                            if peek == b"":
+                                break
+                        continue
+                    if kind == "event":
+                        note = {
+                            "jsonrpc": "2.0",
+                            "method": "events.update",
+                            "params": payload,
+                        }
+                        client.sendall((canonical(note) + "\n").encode())
+                        continue
+                    if kind == "closed":
+                        note = {
+                            "jsonrpc": "2.0",
+                            "method": "events.closed",
+                            "params": {"reason": payload, "seq": self.events.seq},
+                        }
+                        with contextlib.suppress(OSError):
+                            client.sendall((canonical(note) + "\n").encode())
+                        break
+            except (OSError, ValueError):
+                pass
+            finally:
+                self.events.unsubscribe(subscriber)
+                with contextlib.suppress(OSError):
+                    client.close()
+                with self._subscriber_lock:
+                    self._subscriber_threads.discard(threading.current_thread())
+
+        thread = threading.Thread(
+            target=_run, name=f"worker-events-{subscriber.sub_id}", daemon=True
+        )
+        with self._subscriber_lock:
+            self._subscriber_threads.add(thread)
+        thread.start()
 
     def serve(self):
         self.start()
@@ -3654,25 +3905,34 @@ class Worker:
                     if self.stop.is_set():
                         break
                     raise
-                with client:
+                handed_off = False
+                try:
                     client.settimeout(1)
-                    try:
-                        with client.makefile("rb") as stream:
-                            raw = stream.readline(MAX_MESSAGE + 1)
-                        if len(raw) > MAX_MESSAGE or not raw.endswith(b"\n"):
-                            reply = error_response(
-                                None,
-                                Fault(
-                                    "INVALID_REQUEST",
-                                    "expected newline-delimited request within 1 MiB",
-                                ),
-                            )
-                        else:
-                            reply = self.response(raw)
+                    with client.makefile("rb") as stream:
+                        raw = stream.readline(MAX_MESSAGE + 1)
+                    if len(raw) > MAX_MESSAGE or not raw.endswith(b"\n"):
+                        reply = error_response(
+                            None,
+                            Fault(
+                                "INVALID_REQUEST",
+                                "expected newline-delimited request within 1 MiB",
+                            ),
+                        )
+                        subscriber = None
+                    else:
+                        reply, subscriber = self._handle_request(raw, stream=True)
+                    if subscriber is not None:
+                        self._start_subscriber_stream(client, reply, subscriber)
+                        handed_off = True
+                    else:
                         client.sendall((canonical(reply) + "\n").encode())
-                    except (OSError, ValueError):
-                        # A lost reply does not roll back an accepted submission.
-                        pass
+                except (OSError, ValueError):
+                    # A lost reply does not roll back an accepted submission.
+                    pass
+                finally:
+                    if not handed_off:
+                        with contextlib.suppress(OSError):
+                            client.close()
         finally:
             self.close()
 

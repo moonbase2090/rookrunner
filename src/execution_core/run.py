@@ -227,6 +227,7 @@ unresolved attempt. A timed-out `docker exec` does not keep partial stdout
 or stderr.
 """
 
+import codecs
 import contextlib
 import contextvars
 import hashlib
@@ -250,6 +251,7 @@ from .commands import ENV_NAME as _ENV_NAME
 from .node24 import BINARY as _NODE24_BINARY
 from .node24 import inspect_node24, node_version
 from .commands import (
+    LogStream,
     MaskList,
     job_output_value,
     mask_stored_copy,
@@ -357,6 +359,20 @@ _RUNNER_TEMP = "/github/runner-temp"
 _TOOL_CACHE = "/github/tool-cache"
 _ATTEMPT = contextvars.ContextVar("rookrunner_attempt", default=None)
 _WORKFLOW_PATH = contextvars.ContextVar("rookrunner_workflow_path", default=None)
+_EVENT_SINK = contextvars.ContextVar("rookrunner_event_sink", default=None)
+
+
+def _emit_to(sink, event_type, data):
+    if sink is None:
+        return
+    with contextlib.suppress(Exception):
+        sink(event_type, data)
+
+
+def _emit_event(event_type, data):
+    _emit_to(_EVENT_SINK.get(), event_type, data)
+
+
 # GitHub-hosted runners have access to the public internet by default.
 # https://docs.github.com/en/actions/concepts/runners/private-networking
 # `none` leaves the job with no egress. `bridge` is the opt-in.
@@ -598,6 +614,98 @@ def _invoke(docker, args, timeout):
     except subprocess.TimeoutExpired as exc:
         raise _Timeout from exc
     return completed.returncode, completed.stdout, completed.stderr
+
+
+def _invoke_streaming(docker, args, timeout, *, on_stdout_chunk=None, on_stderr_chunk=None):
+    """Run one Docker command while streaming stdout/stderr incrementally.
+
+    Returns exact raw `(returncode, stdout_bytes, stderr_bytes)` so stored
+    logs and downstream masking remain byte-for-byte identical to `_invoke`.
+    """
+
+    try:
+        process = subprocess.Popen(
+            [docker, *args],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=docker_subprocess_env(),
+        )
+    except FileNotFoundError as exc:
+        _setup("Docker is missing", exc)
+
+    stdout_buf = bytearray()
+    stderr_buf = bytearray()
+
+    def _drain(pipe, buf, callback):
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        try:
+            while True:
+                chunk = pipe.read(4096)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                if callback is not None:
+                    text = decoder.decode(chunk, final=False)
+                    if text:
+                        callback(text, False)
+            if callback is not None:
+                tail = decoder.decode(b"", final=True)
+                callback(tail, True)
+        finally:
+            with contextlib.suppress(OSError):
+                pipe.close()
+
+    stdout_thread = threading.Thread(
+        target=_drain,
+        args=(process.stdout, stdout_buf, on_stdout_chunk),
+        daemon=True,
+    )
+    stderr_thread = threading.Thread(
+        target=_drain,
+        args=(process.stderr, stderr_buf, on_stderr_chunk),
+        daemon=True,
+    )
+    stdout_thread.start()
+    stderr_thread.start()
+    try:
+        returncode = process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        with contextlib.suppress(OSError):
+            process.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+            process.wait(timeout=1)
+        stdout_thread.join(timeout=1)
+        stderr_thread.join(timeout=1)
+        raise _Timeout from exc
+    stdout_thread.join()
+    stderr_thread.join()
+    return returncode, bytes(stdout_buf), bytes(stderr_buf)
+
+
+def _clone_masks(source):
+    copied = MaskList()
+    if source is None:
+        return copied
+    copied.extend(source)
+    secrets = getattr(source, "secrets", None)
+    if isinstance(secrets, list):
+        copied.secrets.extend(secrets)
+    return copied
+
+
+def _emit_step_finished(record, job_id):
+    _emit_event(
+        "step.finished",
+        {
+            "job_id": record.get("job_id") or job_id,
+            "index": record.get("index"),
+            "id": record.get("id"),
+            "name": record.get("name"),
+            "status": record.get("status"),
+            "exit_code": record.get("exit_code"),
+            "error": record.get("error"),
+        },
+    )
 
 
 def _pinned(image):
@@ -3022,6 +3130,7 @@ def run_job(
     package_cache=None,
     compiler_cache=None,
     compiler_dir=None,
+    on_event=None,
 ):
     """Run `plan` in one container identified by `image`.
 
@@ -3139,6 +3248,7 @@ def run_job(
     service_cleanup = 0
     attempt_token = None
     path_token = None
+    event_token = _EVENT_SINK.set(on_event) if on_event is not None else None
     socket_temp = None
     socket_volume = None
     try:
@@ -3577,6 +3687,21 @@ def run_job(
                                     continue
                                 prelude = _secret_prelude(runtime)
                                 _share_secret_masks(runtime.masks, secret_sink)
+                                _emit_event(
+                                    "job.started",
+                                    {
+                                        "job_id": active_job.get("id"),
+                                        "step_count": len(active_job["steps"]),
+                                        "steps": [
+                                            {
+                                                "index": item.get("index"),
+                                                "id": item.get("id"),
+                                                "name": item.get("name"),
+                                            }
+                                            for item in active_job["steps"]
+                                        ],
+                                    },
+                                )
                                 attached = False
                                 for step in active_job["steps"]:
                                     if deadline - time.monotonic() <= 0:
@@ -3610,6 +3735,7 @@ def run_job(
                                     _stamp_oidc_notes(record, runtime)
                                     records.append(record)
                                     prior.append(record)
+                                    _emit_step_finished(record, active_job.get("id"))
                                     if _step_fails_the_job(record):
                                         job_failed = True
                                         if failed is None:
@@ -3657,6 +3783,7 @@ def run_job(
                                     _stamp_token_warning(record, runtime, token_now())
                                     _stamp_oidc_notes(record, runtime)
                                     records.append(record)
+                                    _emit_step_finished(record, job.get("id"))
                                     post_index += 1
                                     if _step_fails_the_job(record):
                                         job_failed = True
@@ -3706,6 +3833,13 @@ def run_job(
                 if cancelled_run:
                     return None
                 result_name = "failure" if job_failed else "success"
+                _emit_event(
+                    "job.finished",
+                    {
+                        "job_id": job["id"],
+                        "status": "failed" if job_failed else "succeeded",
+                    },
+                )
                 results[job["id"]] = {
                     "result": result_name,
                     "outputs": produced if publish else {},
@@ -3722,15 +3856,19 @@ def run_job(
     except _JobDeadline as exc:
         if exc.step is not None:
             records.append(exc.step)
+            _emit_step_finished(exc.step, exc.step.get("job_id"))
         graceful = True
         outcome = _cancelled(resolved, reference, records)
     except _StepTimedOut as exc:
         records.append(exc.step)
+        _emit_step_finished(exc.step, exc.step.get("job_id"))
         graceful = True
         outcome = _outcome(resolved, reference, records, exc.step)
     except Exception as exc:
         failure = exc
     finally:
+        if event_token is not None:
+            _EVENT_SINK.reset(event_token)
         if path_token is not None:
             _WORKFLOW_PATH.reset(path_token)
         if attempt_token is not None:
@@ -4111,6 +4249,16 @@ def _consider_step(
         )
     if not enabled:
         return _step_result(prepared, "skipped", None, "", "", None, job_id)
+    _emit_event(
+        "step.started",
+        {
+            "job_id": job_id,
+            "index": prepared.get("index"),
+            "id": prepared.get("id"),
+            "name": prepared.get("name"),
+            "step_count": len(job.get("steps") or ()),
+        },
+    )
     if (
         "uses" not in step
         and step.get("javascript") != "node24"
@@ -4960,6 +5108,15 @@ def _consider_post(
     posted["index"] = index
     if not enabled:
         return _step_result(posted, "skipped", None, "", "", None, job_id)
+    _emit_event(
+        "step.started",
+        {
+            "job_id": job_id,
+            "index": posted.get("index"),
+            "id": posted.get("id"),
+            "name": posted.get("name"),
+        },
+    )
     extra = dict(saved)
     extra.update(_post_state_env(runtime, step["index"]))
     extra["GITHUB_STATE"] = f"/run/rookrunner-cmd/{post_script}-state"
@@ -5055,11 +5212,58 @@ def _run_step(
     bounded = step if timeout_step is None else timeout_step
     limit, job_bound = _exec_limit(remaining, _step_seconds(bounded, step_timeout))
     try:
-        code, stdout, stderr = _invoke(
-            docker,
-            ["exec", "--workdir", workdir, *env_args, name, *command],
-            limit,
-        )
+        exec_args = ["exec", "--workdir", workdir, *env_args, name, *command]
+        sink = _EVENT_SINK.get()
+        if sink is None:
+            code, stdout, stderr = _invoke(docker, exec_args, limit)
+        else:
+            live_masks = _clone_masks(runtime.masks)
+            mask_lock = threading.Lock()
+            out_stream = LogStream(live_masks, commands=True)
+            err_stream = LogStream(live_masks, commands=False)
+            step_index = step.get("index")
+            step_name = step.get("name") or step.get("id")
+
+            def _make_handler(stream_name, log_stream):
+                def _handle(text, final):
+                    with mask_lock:
+                        rendered = log_stream.feed(text) if text else ""
+                        tail = log_stream.finish() if final else ""
+                    if rendered:
+                        for line in rendered.splitlines():
+                            _emit_to(
+                                sink,
+                                "log.line",
+                                {
+                                    "job_id": job_id,
+                                    "step_index": step_index,
+                                    "step_name": step_name,
+                                    "stream": stream_name,
+                                    "line": line,
+                                },
+                            )
+                    if tail:
+                        _emit_to(
+                            sink,
+                            "log.line",
+                            {
+                                "job_id": job_id,
+                                "step_index": step_index,
+                                "step_name": step_name,
+                                "stream": stream_name,
+                                "line": tail,
+                            },
+                        )
+
+                return _handle
+
+            code, stdout, stderr = _invoke_streaming(
+                docker,
+                exec_args,
+                limit,
+                on_stdout_chunk=_make_handler("stdout", out_stream),
+                on_stderr_chunk=_make_handler("stderr", err_stream),
+            )
     except _Timeout:
         # The docker client is gone. Partial stdout and stderr from that call
         # are discarded. Command files from this step are not applied.

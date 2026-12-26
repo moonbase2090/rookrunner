@@ -18,7 +18,8 @@ Mutating requests carry an explicit protocol version; unsupported versions retur
 
 Initial limits: 1 MiB per message and 64 KiB of decoded log data per page.
 Long-running jobs never hold a submission response open for their full execution.
-Poll run status and paginated logs in v0. Streaming subscriptions are deferred.
+Clients may poll `run.get`/`run.progress`/`status.view`, or open a dedicated
+streaming connection with `events.subscribe` for push notifications.
 
 ## Operations
 
@@ -32,6 +33,32 @@ Poll run status and paginated logs in v0. Streaming subscriptions are deferred.
 | run.cancel | Version, run ID | Current run and cancellation-request status |
 | run.artifacts | Run ID, optional cursor | Artifact manifest entries and next cursor |
 | artifact.read | Artifact ID, offset, bounded byte limit | Base64 bytes, next offset, end flag |
+| run.progress | Run ID | Live or stored step list, current step/test, and parsed test counts |
+| events.subscribe | Optional `after_seq`, `run_id`, `repository`, `include_logs` (default `false`) | Initial `{seq, active_runs, events}` response followed by newline-delimited `events.update` notifications |
+
+### Realtime event streaming (`events.subscribe`)
+
+`events.subscribe` upgrades a local Unix socket connection to a server-push
+JSON-RPC 2.0 stream without blocking the worker accept loop or any job step:
+
+- The initial response returns `{seq, active_runs, events}` atomically under
+  the worker lock. When `after_seq` is supplied and still inside the 2,000-event
+  ring buffer, matching events in `(after_seq, seq]` are replayed in `events`;
+  if `after_seq` is evicted or ahead of `seq`, the worker returns
+  `CURSOR_EXPIRED`.
+- Subsequent events arrive on the same socket as JSON-RPC 2.0 notifications with
+  method `events.update` and `params` containing `{seq, ts, type, run_id,
+  repository, data}`.
+- Event types: `run.started`, `run.finished`, `job.started`, `job.finished`,
+  `step.started`, `step.finished`, `test.started`, `test.passed`,
+  `test.failed`, `test.skipped`, and `log.line` (only delivered when
+  `include_logs: true`). All streamed log lines and parsed test names pass
+  through live secret and token-prefix masking before entering the event bus.
+- Backpressure is isolated per subscriber: at most 16 concurrent subscribers are
+  accepted (`QUEUE_FULL` beyond that), each with a bounded 512-event queue. A
+  lagged subscriber receives a terminal `events.closed` notification with
+  `reason: "CURSOR_EXPIRED"` and is disconnected so slow readers never stall
+  container execution.
 
 Source and workflow paths are repository-relative. Reject escapes outside the configured repository.
 Do not accept arbitrary execution commands as an undocumented escape hatch.

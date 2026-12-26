@@ -26,6 +26,8 @@ METHODS = [
     "run.status",
     "status.view",
     "poll.record",
+    "run.progress",
+    "events.subscribe",
 ]
 ERROR_CODES = {
     "PARSE_ERROR": -32700,

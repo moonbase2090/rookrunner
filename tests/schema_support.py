@@ -36,7 +36,13 @@ def validate_response(method, reply):
     if "result" not in reply:
         return
     result = reply["result"]
-    runs = result["runs"] if method == "run.list" else [result] if "run_id" in result else []
+    runs = (
+        result["runs"]
+        if method == "run.list"
+        else [result]
+        if "run_id" in result and "input" in result
+        else []
+    )
     for run in runs:
         # Cross-field invariants cannot be expressed by portable JSON Schema.
         kind = run["input"]["kind"]

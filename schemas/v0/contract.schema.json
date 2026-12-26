@@ -614,6 +614,12 @@
         },
         {
           "$ref": "#/$defs/poll.record.request"
+        },
+        {
+          "$ref": "#/$defs/run.progress.request"
+        },
+        {
+          "$ref": "#/$defs/events.subscribe.request"
         }
       ]
     },
@@ -1498,7 +1504,9 @@
             "run.cancel",
             "run.status",
             "status.view",
-            "poll.record"
+            "poll.record",
+            "run.progress",
+            "events.subscribe"
           ]
         },
         "capabilities": {
@@ -2676,6 +2684,9 @@
               "type": "null"
             }
           ]
+        },
+        "progress": {
+          "$ref": "#/$defs/RunProgressSummary"
         }
       },
       "required": [
@@ -3184,6 +3195,541 @@
         }
       ]
     },
+    "TestCounts": {
+      "type": "object",
+      "properties": {
+        "passed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "failed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "skipped": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "passed",
+        "failed",
+        "skipped"
+      ],
+      "additionalProperties": false
+    },
+    "StepProgress": {
+      "type": "object",
+      "properties": {
+        "index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^[^\\ud800-\\udfff]*$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "name": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "pattern": "^[^\\ud800-\\udfff]*$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "job_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^[^\\ud800-\\udfff]*$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "status": {
+          "enum": [
+            "pending",
+            "running",
+            "succeeded",
+            "failed",
+            "skipped"
+          ]
+        },
+        "exit_code": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 255
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "started_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "finished_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "index",
+        "id",
+        "name",
+        "job_id",
+        "status",
+        "exit_code",
+        "started_at",
+        "finished_at"
+      ],
+      "additionalProperties": false
+    },
+    "RunProgressSummary": {
+      "type": "object",
+      "properties": {
+        "step_index": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "step_count": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "current_step": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "pattern": "^[^\\ud800-\\udfff]*$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "current_test": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512,
+              "pattern": "^[^\\ud800-\\udfff]*$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tests": {
+          "$ref": "#/$defs/TestCounts"
+        }
+      },
+      "required": [
+        "step_index",
+        "step_count",
+        "current_step",
+        "current_test",
+        "tests"
+      ],
+      "additionalProperties": false
+    },
+    "RunProgress": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "repository": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,99})/[A-Za-z0-9](?:[A-Za-z0-9._-]{0,99})$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "workflow": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024,
+              "pattern": "^[^\\ud800-\\udfff]*$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "job_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024,
+              "pattern": "^[^\\ud800-\\udfff]*$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/State"
+        },
+        "started_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "finished_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "step_index": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "step_count": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "current_step": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "pattern": "^[^\\ud800-\\udfff]*$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "current_test": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512,
+              "pattern": "^[^\\ud800-\\udfff]*$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tests": {
+          "$ref": "#/$defs/TestCounts"
+        },
+        "steps": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/StepProgress"
+          }
+        }
+      },
+      "required": [
+        "run_id",
+        "repository",
+        "workflow",
+        "job_id",
+        "state",
+        "started_at",
+        "finished_at",
+        "step_index",
+        "step_count",
+        "current_step",
+        "current_test",
+        "tests",
+        "steps"
+      ],
+      "additionalProperties": false
+    },
+    "EventRecord": {
+      "type": "object",
+      "properties": {
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "ts": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "type": {
+          "enum": [
+            "run.started",
+            "run.finished",
+            "job.started",
+            "job.finished",
+            "step.started",
+            "step.finished",
+            "test.started",
+            "test.passed",
+            "test.failed",
+            "test.skipped",
+            "log.line"
+          ]
+        },
+        "run_id": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "repository": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,99})/[A-Za-z0-9](?:[A-Za-z0-9._-]{0,99})$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "data": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "seq",
+        "ts",
+        "type",
+        "run_id",
+        "repository",
+        "data"
+      ],
+      "additionalProperties": false
+    },
+    "EventsSubscribeResult": {
+      "type": "object",
+      "properties": {
+        "seq": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "active_runs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RunProgress"
+          }
+        },
+        "events": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/EventRecord"
+          }
+        }
+      },
+      "required": [
+        "seq",
+        "active_runs",
+        "events"
+      ],
+      "additionalProperties": false
+    },
+    "run.progress.request": {
+      "type": "object",
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "id": {
+          "$ref": "#/$defs/RequestId"
+        },
+        "method": {
+          "const": "run.progress"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "run_id": {
+              "$ref": "#/$defs/Uuid"
+            }
+          },
+          "required": [
+            "run_id"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "jsonrpc",
+        "id",
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "run.progress.response": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "jsonrpc": {
+              "const": "2.0"
+            },
+            "id": {
+              "$ref": "#/$defs/RequestId"
+            },
+            "result": {
+              "$ref": "#/$defs/RunProgress"
+            }
+          },
+          "required": [
+            "jsonrpc",
+            "id",
+            "result"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "$ref": "#/$defs/ErrorResponse"
+        }
+      ]
+    },
+    "events.subscribe.request": {
+      "type": "object",
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "id": {
+          "$ref": "#/$defs/RequestId"
+        },
+        "method": {
+          "const": "events.subscribe"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "after_seq": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9223372036854775807
+            },
+            "run_id": {
+              "$ref": "#/$defs/Uuid"
+            },
+            "repository": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,99})/[A-Za-z0-9](?:[A-Za-z0-9._-]{0,99})$"
+            },
+            "include_logs": {
+              "type": "boolean"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "jsonrpc",
+        "id",
+        "method"
+      ],
+      "additionalProperties": false
+    },
+    "events.subscribe.response": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "jsonrpc": {
+              "const": "2.0"
+            },
+            "id": {
+              "$ref": "#/$defs/RequestId"
+            },
+            "result": {
+              "$ref": "#/$defs/EventsSubscribeResult"
+            }
+          },
+          "required": [
+            "jsonrpc",
+            "id",
+            "result"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "$ref": "#/$defs/ErrorResponse"
+        }
+      ]
+    },
     "Response": {
       "oneOf": [
         {
@@ -3226,6 +3772,12 @@
                 },
                 {
                   "$ref": "#/$defs/PollRecordResult"
+                },
+                {
+                  "$ref": "#/$defs/RunProgress"
+                },
+                {
+                  "$ref": "#/$defs/EventsSubscribeResult"
                 }
               ]
             }
