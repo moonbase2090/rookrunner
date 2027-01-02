@@ -503,3 +503,193 @@ class FailureTests(unittest.TestCase):
                         call(directory, "worker.describe", {})
                 finally:
                     thread.join(timeout=5)
+
+    def test_unresolved_container_reports_not_ready_and_self_heals_when_gone(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory) / "state"
+            worker = Worker(directory, state)
+            worker.start()
+            try:
+                lost_run = self._insert_running(worker, "lost-live")
+                lost_run["attempt_id"] = str(uuid.uuid4())
+                with worker.guard, worker.db:
+                    worker.save(lost_run)
+                name = "rookrunner-1234567890abcdef"
+                worker._write_ownership(lost_run["attempt_id"], name)
+                attempt_dir = state / "attempts" / lost_run["attempt_id"]
+                attempt_dir.mkdir(parents=True)
+                (attempt_dir / "marker").write_text("leftover")
+                lost = worker._commit_lost(lost_run, name)
+                self.assertEqual(lost["cleanup"], "unresolved")
+                self.assertEqual(worker.unresolved.get(lost["attempt_id"]), name)
+
+                # While the container is still present, describe must be honest
+                # (`ready=False`) so pollers skip this worker instead of hitting
+                # WORKER_NOT_READY on submit.
+                with patch(
+                    "execution_core.worker.owned_container_present", return_value=True
+                ) as present:
+                    reply = worker.response(b'{"jsonrpc":"2.0","id":1,"method":"worker.describe"}')
+                present.assert_called_once_with(name)
+                validate_response("worker.describe", reply)
+                self.assertIs(reply["result"]["ready"], False)
+                self.assertIn("unresolved", reply["result"]["readiness_error"])
+                self.assertTrue((state / "ownership" / lost["attempt_id"]).exists())
+                self.assertEqual(worker.get(lost["run_id"])["cleanup"], "unresolved")
+
+                # Once the container disappears, the live worker reconciles
+                # without a restart: ownership and attempt dir are removed,
+                # cleanup is confirmed, and ready flips back to True.
+                with patch(
+                    "execution_core.worker.owned_container_present", return_value=False
+                ) as present:
+                    recovered = worker.response(
+                        b'{"jsonrpc":"2.0","id":2,"method":"worker.describe"}'
+                    )
+                present.assert_called_once_with(name)
+                validate_response("worker.describe", recovered)
+                self.assertIs(recovered["result"]["ready"], True)
+                self.assertIsNone(recovered["result"]["readiness_error"])
+                self.assertFalse(worker.unresolved)
+                self.assertFalse((state / "ownership" / lost["attempt_id"]).exists())
+                self.assertFalse(attempt_dir.exists())
+                self.assertEqual(
+                    worker.get(lost["run_id"])["cleanup"],
+                    "confirmed_no_external_resources",
+                )
+            finally:
+                worker.close()
+
+    def test_active_reconcile_retries_removal_and_wakes_queue(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory) / "state"
+            worker = Worker(directory, state)
+            worker.start()
+            try:
+                lost_run = self._insert_running(worker, "lost-active")
+                lost_run["attempt_id"] = str(uuid.uuid4())
+                with worker.guard, worker.db:
+                    worker.save(lost_run)
+                name = "rookrunner-abcdef0123456789"
+                worker._write_ownership(lost_run["attempt_id"], name)
+                lost = worker._commit_lost(lost_run, name)
+                before_gen = worker.queue_generation
+
+                # Removal still failing stays fail-closed.
+                with patch(
+                    "execution_core.worker.release_owned_container", return_value=False
+                ) as release:
+                    worker._reconcile_unresolved(remove=True)
+                release.assert_called_once_with(name)
+                self.assertEqual(worker.unresolved.get(lost["attempt_id"]), name)
+                self.assertEqual(worker.queue_generation, before_gen)
+
+                # Once removal succeeds, unresolved clears and queued work wakes.
+                with patch(
+                    "execution_core.worker.release_owned_container", return_value=True
+                ) as release:
+                    worker._reconcile_unresolved(remove=True)
+                release.assert_called_once_with(name)
+                self.assertFalse(worker.unresolved)
+                self.assertFalse((state / "ownership" / lost["attempt_id"]).exists())
+                self.assertEqual(
+                    worker.get(lost["run_id"])["cleanup"],
+                    "confirmed_no_external_resources",
+                )
+                self.assertGreater(worker.queue_generation, before_gen)
+            finally:
+                worker.close()
+
+    def test_invalid_unresolved_ownership_stays_not_ready(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory) / "state"
+            worker = Worker(directory, state)
+            worker.start()
+            try:
+                lost_run = self._insert_running(worker, "lost-symlink")
+                lost_run["attempt_id"] = str(uuid.uuid4())
+                with worker.guard, worker.db:
+                    worker.save(lost_run)
+                owner_dir = state / "ownership"
+                owner_dir.mkdir(mode=0o700, exist_ok=True)
+                outside = Path(directory) / "outside"
+                outside.write_text("rookrunner-0123456789abcdef\n")
+                (owner_dir / lost_run["attempt_id"]).symlink_to(outside)
+                worker._commit_lost(lost_run, None)
+                with patch("execution_core.worker.release_owned_container") as release:
+                    worker._reconcile_unresolved(remove=True)
+                    reply = worker.response(b'{"jsonrpc":"2.0","id":1,"method":"worker.describe"}')
+                release.assert_not_called()
+                validate_response("worker.describe", reply)
+                self.assertIs(reply["result"]["ready"], False)
+                self.assertIn("unresolved", reply["result"]["readiness_error"])
+                self.assertIn(lost_run["attempt_id"], worker.unresolved)
+            finally:
+                worker.close()
+
+    def test_describe_ready_matches_submit_workflow_not_ready_conditions(self):
+        """Guard invariant: if submit_workflow refuses WORKER_NOT_READY, describe is not ready."""
+        image = "sha256:" + "ab" * 32
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory) / "state"
+            worker = Worker(directory, state, runner_image=image)
+            worker.start()
+            try:
+                cases = [
+                    ("stopped", lambda: worker.stop.set()),
+                    ("execution_error", lambda: setattr(worker, "execution_error", "broken")),
+                    (
+                        "unresolved",
+                        lambda: worker.unresolved.__setitem__(
+                            str(uuid.uuid4()), "rookrunner-0011223344556677"
+                        ),
+                    ),
+                ]
+                for index, (label, break_worker) in enumerate(cases):
+                    with self.subTest(case=label):
+                        worker.stop.clear()
+                        worker.execution_error = None
+                        worker.unresolved.clear()
+                        break_worker()
+                        with (
+                            patch(
+                                "execution_core.worker.runner_image_readiness", return_value=None
+                            ),
+                            patch(
+                                "execution_core.worker.owned_container_present", return_value=True
+                            ),
+                        ):
+                            reply = worker.response(
+                                b'{"jsonrpc":"2.0","id":1,"method":"worker.describe"}'
+                            )
+                            submitted = worker.response(
+                                json.dumps(
+                                    {
+                                        "jsonrpc": "2.0",
+                                        "id": 2,
+                                        "method": "run.submit",
+                                        "params": {
+                                            "version": 1,
+                                            "submission_key": f"guard-{label}-{index}",
+                                            "workflow": ".github/workflows/check.yml",
+                                            "job_id": "check",
+                                            "event": {},
+                                        },
+                                    }
+                                )
+                            )
+                        validate_response("worker.describe", reply)
+                        validate_response("run.submit", submitted)
+                        self.assertEqual(submitted["error"]["data"]["kind"], "WORKER_NOT_READY")
+                        self.assertIs(
+                            reply["result"]["ready"],
+                            False,
+                            f"{label} must report ready=False",
+                        )
+                        if label != "stopped":
+                            self.assertIsNotNone(reply["result"]["readiness_error"])
+            finally:
+                worker.stop.clear()
+                worker.execution_error = None
+                worker.unresolved.clear()
+                worker.close()
