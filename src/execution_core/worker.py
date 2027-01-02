@@ -216,6 +216,7 @@ _CONCURRENCY_NOTE = (
     "Concurrency is enforced on this one worker. A group name is case "
     "insensitive. queue max keeps at most 100 pending runs in that group."
 )
+_UNRESOLVED_BLOCK_MESSAGE = "an unresolved owned container blocks a new attempt"
 
 
 def now():
@@ -1144,6 +1145,8 @@ class Worker:
 
     def _heartbeat_loop(self):
         while not self.stop.wait(HEARTBEAT_SECONDS):
+            if self.unresolved:
+                self._reconcile_unresolved(remove=True)
             self._beat_health(True)
 
     def _beat_health(self, alive):
@@ -1252,6 +1255,76 @@ class Worker:
                 self.retained[attempt_id] = None
             elif status == "name":
                 self._delete_ownership(attempt_id)
+
+    def _reconcile_unresolved(self, *, remove=False):
+        """Clear live unresolved entries once their owned container is gone.
+
+        Runs Docker checks outside `self.guard` so RPC callers are not blocked
+        across container teardown. With `remove=False`, only checks whether the
+        container is still present; with `remove=True` (from `_heartbeat_loop`),
+        actively retries removal with `release_owned_container`. Stays
+        fail-closed on Docker errors, invalid ownership paths, or failed CPU
+        claim release.
+        """
+
+        with self.guard:
+            pending = list(self.unresolved.items())
+        if not pending:
+            return
+        cleared = []
+        for identity, name in pending:
+            target = name
+            if target is None:
+                if not _ATTEMPT_ID.fullmatch(identity or ""):
+                    continue
+                status, disk_name = self._ownership_status(identity)
+                if status == "absent":
+                    cleared.append((identity, name))
+                    continue
+                if status != "name":
+                    continue
+                target = disk_name
+            try:
+                gone = (
+                    release_owned_container(target)
+                    if remove
+                    else not owned_container_present(target)
+                )
+            except Exception:
+                gone = False
+            if gone:
+                cleared.append((identity, name))
+        if not cleared:
+            return
+        woke = False
+        with self.guard:
+            with self.db:
+                records = self._records()
+            by_identity = {}
+            for record in records:
+                if record.get("state") == "lost" and record.get("cleanup") == "unresolved":
+                    rec_id = record.get("attempt_id") or record.get("run_id")
+                    if rec_id:
+                        by_identity[rec_id] = record
+            for identity, expected_name in cleared:
+                if self.unresolved.get(identity) != expected_name:
+                    continue
+                record = by_identity.get(identity)
+                if record is not None:
+                    try:
+                        self._release_cpu_claim(record)
+                    except cpu_budget.BudgetError:
+                        continue
+                self.unresolved.pop(identity, None)
+                self._delete_ownership(identity)
+                if record is not None:
+                    with self.db:
+                        record["cleanup"] = "confirmed_no_external_resources"
+                        self.save(record)
+                        self._release_finished_attempt(record)
+                woke = True
+        if woke:
+            self._wake_queue()
 
     def _ownership_directory(self):
         directory = self.state / "ownership"
@@ -2273,10 +2346,7 @@ class Worker:
         # this map. It blocks only an
         # attempt that would reuse a retained container name or workspace.
         if conflicts_with_unresolved(self.unresolved):
-            raise Fault(
-                "WORKER_NOT_READY",
-                "an unresolved owned container blocks a new attempt",
-            )
+            raise Fault("WORKER_NOT_READY", _UNRESOLVED_BLOCK_MESSAGE)
         expected_commit = (
             p["event"]["after"]
             if p.get("event_name") in ("push", "pull_request")
@@ -2905,52 +2975,60 @@ class Worker:
             "end_of_stream": offset + len(data) == size,
         }
 
+    def _describe(self, p, *, reconcile=True):
+        fields(p)
+        if reconcile and self.unresolved:
+            self._reconcile_unresolved(remove=False)
+        self.runner_image_error = runner_image_readiness(self.runner_image)
+        unresolved_error = (
+            _UNRESOLVED_BLOCK_MESSAGE if conflicts_with_unresolved(self.unresolved) else None
+        )
+        readiness_error = self.execution_error or unresolved_error or self.runner_image_error
+        described = {
+            "protocol_versions": list(PROTOCOL_VERSIONS),
+            "worker_id": self.worker_id,
+            "repository": self.repository,
+            "version": __version__,
+            "engine_release": self.engine_manifest,
+            "state_format_version": STATE_FORMAT_VERSION,
+            "ready": not self.stop.is_set() and readiness_error is None,
+            "readiness_error": readiness_error,
+            "methods": METHODS,
+            "capabilities": [
+                "development.fixture",
+                "run.cancel",
+                "run.logs",
+                "workflow.job",
+            ],
+            "limits": {
+                "message_bytes": MAX_MESSAGE,
+                "log_page_bytes": MAX_LOG_PAGE,
+                "queued_runs": MAX_QUEUE,
+                "list_page": MAX_LIST_PAGE,
+                "cursor_characters": MAX_CURSOR,
+                "request_id_characters": 128,
+                "fixture_output_bytes": MAX_LOG_PAGE,
+                "fixture_delay_ms": 5000,
+                "submission_key_characters": 128,
+                "json_depth": MAX_JSON_DEPTH,
+            },
+            "retention": "runs and submission keys retained indefinitely; terminal attempt directories removed",
+            "storage": self._storage_report(),
+            "log_archive": self._archive_report(),
+            "privileges": self.privileges(),
+        }
+        if self.node24 is not None:
+            described["node24"] = {
+                "digest": self.node24["digest"],
+                "mount": _NODE24_MOUNT,
+            }
+        if self.runner_image_digest is not None:
+            described["runner_image"] = self.runner_image_digest
+        return described
+
     def dispatch(self, method, p):
         if method == "worker.describe":
-            fields(p)
-            self.runner_image_error = runner_image_readiness(self.runner_image)
-            readiness_error = self.execution_error or self.runner_image_error
-            described = {
-                "protocol_versions": list(PROTOCOL_VERSIONS),
-                "worker_id": self.worker_id,
-                "repository": self.repository,
-                "version": __version__,
-                "engine_release": self.engine_manifest,
-                "state_format_version": STATE_FORMAT_VERSION,
-                "ready": not self.stop.is_set() and readiness_error is None,
-                "readiness_error": readiness_error,
-                "methods": METHODS,
-                "capabilities": [
-                    "development.fixture",
-                    "run.cancel",
-                    "run.logs",
-                    "workflow.job",
-                ],
-                "limits": {
-                    "message_bytes": MAX_MESSAGE,
-                    "log_page_bytes": MAX_LOG_PAGE,
-                    "queued_runs": MAX_QUEUE,
-                    "list_page": MAX_LIST_PAGE,
-                    "cursor_characters": MAX_CURSOR,
-                    "request_id_characters": 128,
-                    "fixture_output_bytes": MAX_LOG_PAGE,
-                    "fixture_delay_ms": 5000,
-                    "submission_key_characters": 128,
-                    "json_depth": MAX_JSON_DEPTH,
-                },
-                "retention": "runs and submission keys retained indefinitely; terminal attempt directories removed",
-                "storage": self._storage_report(),
-                "log_archive": self._archive_report(),
-                "privileges": self.privileges(),
-            }
-            if self.node24 is not None:
-                described["node24"] = {
-                    "digest": self.node24["digest"],
-                    "mount": _NODE24_MOUNT,
-                }
-            if self.runner_image_digest is not None:
-                described["runner_image"] = self.runner_image_digest
-            return described
+            return self._describe(p, reconcile=True)
         if method == "run.submit":
             try:
                 result = self._submit_dispatch(p)
@@ -3614,7 +3692,14 @@ class Worker:
             # the lock again and keeps a terminal result that landed mid-stop.
             if method == "run.cancel":
                 result = self.dispatch(method, params)
+            elif method == "worker.describe":
+                if self.unresolved:
+                    self._reconcile_unresolved(remove=False)
+                with self.guard:
+                    result = self._describe(params, reconcile=False)
             elif method == "run.submit":
+                if self.unresolved:
+                    self._reconcile_unresolved(remove=False)
                 with self.guard:
                     result = self.dispatch(method, params)
                     pending = list(self._pending_concurrency_cancels)

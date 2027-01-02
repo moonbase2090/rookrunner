@@ -18,6 +18,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 from execution_core.cli import _places_from_args, _run_poll
 from execution_core.poll import Pass, PollError, poll_once
@@ -514,6 +515,24 @@ class PlacementTests(unittest.TestCase):
             ],
         )
         self.assertEqual([item["host"] for item in self._saved()["submissions"]], ["beta", "gamma"])
+
+    def test_unresolved_worker_is_skipped_until_container_disappears(self):
+        alpha = self._worker("alpha")
+        beta = self._worker("beta")
+        name = "rookrunner-0123456789abcdef"
+        alpha.unresolved["attempt-stuck"] = name
+        with patch("execution_core.worker.owned_container_present", return_value=True):
+            first = self._poll([self._place("alpha", alpha), self._place("beta", beta)])
+        self.assertEqual([item["host"] for item in first["submitted"]], ["beta"])
+        self.assertEqual(self._runs(alpha), 0)
+        self.assertEqual(self._runs(beta), 1)
+        self.assertIn({"reason": "not_ready", "host": "alpha"}, first["skipped"])
+        self._advance()
+        with patch("execution_core.worker.owned_container_present", return_value=False):
+            second = self._poll([self._place("alpha", alpha), self._place("beta", beta)])
+        self.assertEqual([item["host"] for item in second["submitted"]], ["alpha"])
+        self.assertFalse(alpha.unresolved)
+        self.assertEqual(self._runs(alpha), 1)
 
     def test_a_queued_run_fills_the_cap_on_the_next_pass(self):
         alpha = self._worker("alpha")
